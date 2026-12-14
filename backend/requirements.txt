@@ -1,0 +1,21 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+python-multipart>=0.0.20
+pymupdf>=1.25,<2
+pydantic-settings>=2.7
+python-dotenv>=1.0
+
+# Embeddings + vector store
+sentence-transformers>=3.4
+chromadb>=1.0,<2
+langchain>=0.3,<2
+langchain-chroma>=0.2
+langchain-huggingface>=0.3
+
+# Optional hosted LLM (OpenAI-compatible)
+langchain-openai>=0.3
+
+# Tests
+pytest>=8.3
+pytest-asyncio>=0.25
+httpx>=0.28

@@ -1,0 +1,31 @@
+# Local Postgres + pgvector for Agent RAG.
+#
+#   docker compose -f db/docker-compose.yml up -d
+#   DATABASE_URL=postgres://agentrag:agentrag@localhost:5433/agentrag
+#
+# schema.sql runs automatically only when the volume is first created.
+# Port 5433 avoids colliding with an existing local Postgres on 5432.
+
+name: agentrag
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: agentrag
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: agentrag
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentrag -d agentrag"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

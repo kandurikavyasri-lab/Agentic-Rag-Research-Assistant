@@ -1,0 +1,24 @@
+{
+  "_instructions": "Copy this file to eval/questions.json and replace the examples with 10-30 real questions about your own documents. Each question needs at least one expected source: a document filename (or id) and, ideally, the page that answers it. The eval script ignores keys that start with an underscore.",
+  "questions": [
+    {
+      "question": "What exact match score did the retrieval-augmented model achieve on Natural Questions?",
+      "expect": [{ "doc": "rag-paper.pdf", "page": 3 }]
+    },
+    {
+      "question": "How many retrieval rounds does the iterative agent use, and what improvement does it report?",
+      "expect": [{ "doc": "agentic-rag-paper.pdf", "page": 2 }]
+    },
+    {
+      "question": "What limitations do the authors report for the agentic approach?",
+      "expect": [{ "doc": "agentic-rag-paper.pdf", "page": 2 }]
+    },
+    {
+      "question": "Compare single-shot RAG with agentic RAG. What does each contribute, and what are the tradeoffs?",
+      "expect": [
+        { "doc": "rag-paper.pdf", "page": 3 },
+        { "doc": "agentic-rag-paper.pdf", "page": 2 }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+node_modules
+.next
+.data
+.env*.local
+.env
+backend/data
+backend/.venv
+frontend/dist
+eval/questions.json
+samples/
+*.tsbuildinfo
+next-env.d.ts
+.DS_Store
+agent-rag-submission.zip

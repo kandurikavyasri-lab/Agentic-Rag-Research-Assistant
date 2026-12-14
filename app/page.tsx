@@ -1,0 +1,817 @@
+'use client'
+
+import Link from 'next/link'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import ChatMessage from '@/components/ChatMessage'
+import DocumentDetail from '@/components/DocumentDetail'
+import Library from '@/components/Library'
+import Toasts, { type Toast } from '@/components/Toasts'
+import Viewer from '@/components/Viewer'
+import { parseUploadResponse, type UploadPayload } from '@/lib/upload'
+import type {
+  AgentEvent,
+  ChatDetail,
+  ChatSession,
+  Doc,
+  Mode,
+  Source,
+  StoredChatMessage,
+  TraceStep,
+} from '@/lib/types'
+
+type Message = {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  sources?: Source[]
+  trace?: TraceStep[]
+  mode?: Mode
+  error?: boolean
+  streaming?: boolean
+}
+
+type StatusPayload = {
+  mode: Mode
+  chatModel: string | null
+  chunkCount: number
+  limits?: { maxFileBytes: number; maxFilesPerUpload: number }
+}
+
+const SAMPLES = [
+  'What are the main findings across these papers?',
+  'Compare the methodologies used in each document.',
+  'What limitations do the authors report?',
+]
+
+const DEFAULT_MAX_BYTES = 32 * 1024 * 1024
+const DEFAULT_MAX_FILES = 20
+
+function newId(): string {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : Math.random().toString(36).slice(2)
+}
+
+function isSupportedName(name: string): boolean {
+  const lower = name.toLowerCase()
+  return ['.pdf', '.txt', '.md', '.markdown'].some((extension) => lower.endsWith(extension))
+}
+
+export default function Page() {
+  const [docs, setDocs] = useState<Doc[]>([])
+  const [mode, setMode] = useState<Mode>('demo')
+  const [chatModel, setChatModel] = useState<string | null>(null)
+  const [chunkCount, setChunkCount] = useState(0)
+  const [limits, setLimits] = useState({ maxFileBytes: DEFAULT_MAX_BYTES, maxFilesPerUpload: DEFAULT_MAX_FILES })
+
+  const [chats, setChats] = useState<ChatSession[]>([])
+  const [activeChatId, setActiveChatId] = useState<string | null>(null)
+  const [chatLoading, setChatLoading] = useState(false)
+
+  const [messages, setMessages] = useState<Message[]>([])
+  const [input, setInput] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState<string | null>(null)
+
+  const [uploading, setUploading] = useState<string[]>([])
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null)
+  const [uploadErrors, setUploadErrors] = useState<string[]>([])
+
+  const [viewer, setViewer] = useState<Source | null>(null)
+  const [detailId, setDetailId] = useState<string | null>(null)
+  const [libraryOpen, setLibraryOpen] = useState(false)
+  const [toasts, setToasts] = useState<Toast[]>([])
+
+  const fileInput = useRef<HTMLInputElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const initialised = useRef(false)
+
+  const notify = useCallback((message: string, kind: Toast['kind'] = 'success') => {
+    const id = newId()
+    setToasts((previous) => [...previous.slice(-3), { id, kind, message }])
+    window.setTimeout(() => {
+      setToasts((previous) => previous.filter((toast) => toast.id !== id))
+    }, 6500)
+  }, [])
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((previous) => previous.filter((toast) => toast.id !== id))
+  }, [])
+
+  const refreshDocs = useCallback(async () => {
+    try {
+      const [docsResponse, statusResponse] = await Promise.all([
+        fetch('/api/documents', { cache: 'no-store' }),
+        fetch('/api/status', { cache: 'no-store' }),
+      ])
+
+      if (docsResponse.ok) {
+        const data = (await docsResponse.json()) as { docs?: Doc[] }
+        setDocs(data.docs ?? [])
+      }
+      if (statusResponse.ok) {
+        const data = (await statusResponse.json()) as StatusPayload
+        setMode(data.mode ?? 'demo')
+        setChatModel(data.chatModel ?? null)
+        setChunkCount(data.chunkCount ?? 0)
+        if (data.limits) setLimits(data.limits)
+      }
+    } catch {
+      // The dev server may still be booting; the next action retries.
+    }
+  }, [])
+
+  const refreshChats = useCallback(async () => {
+    try {
+      const response = await fetch('/api/chats', { cache: 'no-store' })
+      if (!response.ok) return
+      const data = (await response.json()) as { chats?: ChatSession[] }
+      setChats(data.chats ?? [])
+    } catch {
+      // History is optional; answering still works if SQLite is unavailable.
+    }
+  }, [])
+
+  const openChat = useCallback(
+    async (id: string) => {
+      setChatLoading(true)
+      try {
+        const response = await fetch(`/api/chats/${encodeURIComponent(id)}`, { cache: 'no-store' })
+        const data = (await response.json().catch(() => ({}))) as { chat?: ChatDetail; error?: string }
+        if (!response.ok || !data.chat) {
+          throw new Error(data.error || `Could not open the conversation (${response.status}).`)
+        }
+
+        const chat = data.chat
+        setActiveChatId(chat.id)
+        setMessages(
+          chat.messages.map((message: StoredChatMessage) => ({
+            id: message.id,
+            role: message.role,
+            content: message.content,
+            sources: message.sources ?? undefined,
+            trace: message.trace ?? undefined,
+            mode: message.mode ?? undefined,
+            error: message.error,
+          })),
+        )
+        setStatus(null)
+        setLibraryOpen(false)
+        window.history.replaceState(null, '', `/?chat=${encodeURIComponent(chat.id)}`)
+      } catch (error) {
+        notify(error instanceof Error ? error.message : 'Could not open the conversation.', 'error')
+      } finally {
+        setChatLoading(false)
+      }
+    },
+    [notify],
+  )
+
+  const newChat = useCallback(() => {
+    if (busy) return
+    setMessages([])
+    setActiveChatId(null)
+    setStatus(null)
+    setLibraryOpen(false)
+    window.history.replaceState(null, '', '/')
+    requestAnimationFrame(() => textareaRef.current?.focus())
+  }, [busy])
+
+  useEffect(() => {
+    if (initialised.current) return
+    initialised.current = true
+
+    void (async () => {
+      await Promise.all([refreshDocs(), refreshChats()])
+      const params = new URLSearchParams(window.location.search)
+      const chatId = params.get('chat')
+      const docId = params.get('doc')
+      if (chatId) await openChat(chatId)
+      if (docId) setDetailId(docId)
+      if (params.get('upload') === '1') {
+        setLibraryOpen(true)
+        window.setTimeout(() => fileInput.current?.click(), 300)
+      }
+    })()
+  }, [openChat, refreshChats, refreshDocs])
+
+  useEffect(() => {
+    const element = scrollRef.current
+    if (!element) return
+    const distance = element.scrollHeight - element.scrollTop - element.clientHeight
+    const streaming = messages[messages.length - 1]?.streaming
+    if (distance < 260 || streaming) element.scrollTop = element.scrollHeight
+  }, [messages])
+
+  useEffect(() => {
+    const element = textareaRef.current
+    if (!element) return
+    element.style.height = 'auto'
+    element.style.height = `${Math.min(element.scrollHeight, 168)}px`
+  }, [input])
+
+  const upload = useCallback(
+    (files: File[]) => {
+      if (!files.length) return
+
+      const errors: string[] = []
+      const accepted: File[] = []
+      const maxFiles = limits.maxFilesPerUpload
+
+      for (const file of files) {
+        if (!isSupportedName(file.name)) {
+          errors.push(`${file.name}: unsupported file type (PDF, TXT and Markdown only)`)
+          continue
+        }
+        if (file.size === 0) {
+          errors.push(`${file.name}: the file is empty`)
+          continue
+        }
+        if (file.size > limits.maxFileBytes) {
+          errors.push(
+            `${file.name}: larger than ${Math.round(limits.maxFileBytes / 1024 / 1024)} MB`,
+          )
+          continue
+        }
+        if (accepted.length >= maxFiles) {
+          errors.push(`${file.name}: too many files (limit ${maxFiles} per upload)`)
+          continue
+        }
+        accepted.push(file)
+      }
+
+      setUploadErrors(errors)
+      errors.forEach((error) => notify(error, 'error'))
+      if (!accepted.length) return
+
+      const form = new FormData()
+      accepted.forEach((file) => form.append('files', file))
+      setUploading(accepted.map((file) => file.name))
+      setUploadProgress(0)
+
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', '/api/documents')
+      xhr.timeout = 10 * 60 * 1000
+
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable) return
+        setUploadProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)))
+      }
+
+      const finish = async (payload: UploadPayload) => {
+        const serverErrors = [...errors, ...(payload.errors ?? [])]
+        const warnings = payload.warnings ?? []
+        setUploadErrors(serverErrors)
+        serverErrors.forEach((error) => notify(error, 'error'))
+        warnings.forEach((warning) => notify(warning, 'info'))
+
+        const count = payload.docs?.length ?? 0
+        if (count) {
+          notify(`${count} document${count === 1 ? '' : 's'} indexed and ready to search.`, 'success')
+        } else if (!serverErrors.length) {
+          notify(payload.error || 'The upload failed. Check the server log for details.', 'error')
+        }
+
+        setUploading([])
+        setUploadProgress(null)
+        setLibraryOpen(false)
+        await Promise.all([refreshDocs(), refreshChats()])
+        requestAnimationFrame(() => textareaRef.current?.focus())
+      }
+
+      xhr.onload = () => {
+        const { payload } = parseUploadResponse(xhr.status, xhr.responseText, xhr.statusText)
+        if (xhr.status >= 500 && !payload.error) payload.error = 'The server failed while indexing the upload.'
+        void finish(payload)
+      }
+
+      xhr.onerror = () => {
+        setUploading([])
+        setUploadProgress(null)
+        const message =
+          'The app server could not be reached. Start it with "npm run dev" in the project folder, wait for "Ready", then retry the upload.'
+        setUploadErrors([message])
+        notify(message, 'error')
+      }
+
+      xhr.ontimeout = () => {
+        setUploading([])
+        setUploadProgress(null)
+        const message = 'Upload timed out while indexing. Try a smaller document.'
+        setUploadErrors([message])
+        notify(message, 'error')
+      }
+
+      xhr.send(form)
+    },
+    [limits, notify, refreshChats, refreshDocs],
+  )
+
+  const removeDoc = useCallback(
+    async (id: string) => {
+      const doc = docs.find((candidate) => candidate.id === id)
+      if (!doc) return
+      if (busy) {
+        notify('Wait for the current answer to finish before deleting a document.', 'info')
+        return
+      }
+      if (!window.confirm(`Remove "${doc.name}" and its vector index?`)) return
+
+      try {
+        const response = await fetch(`/api/documents/${id}`, { method: 'DELETE' })
+        const data = (await response.json().catch(() => ({}))) as { error?: string }
+        if (!response.ok) throw new Error(data.error || `Delete failed (${response.status}).`)
+        setViewer((current) => (current?.docId === id ? null : current))
+        setDetailId((current) => (current === id ? null : current))
+        notify(`Deleted "${doc.name}" and its indexed chunks.`)
+        await refreshDocs()
+      } catch (error) {
+        notify(error instanceof Error ? error.message : 'The document could not be deleted.', 'error')
+      }
+    },
+    [busy, docs, notify, refreshDocs],
+  )
+
+  const removeChat = useCallback(
+    async (id: string) => {
+      if (busy) {
+        notify('Wait for the current answer to finish before deleting a conversation.', 'info')
+        return
+      }
+      const chat = chats.find((candidate) => candidate.id === id)
+      if (!window.confirm(`Delete the conversation "${chat?.title ?? 'this conversation'}"?`)) return
+
+      try {
+        const response = await fetch(`/api/chats/${id}`, { method: 'DELETE' })
+        if (!response.ok) {
+          const data = (await response.json().catch(() => ({}))) as { error?: string }
+          throw new Error(data.error || `Delete failed (${response.status}).`)
+        }
+        if (activeChatId === id) {
+          setMessages([])
+          setActiveChatId(null)
+          window.history.replaceState(null, '', '/')
+        }
+        await refreshChats()
+        notify('Conversation deleted.')
+      } catch (error) {
+        notify(error instanceof Error ? error.message : 'The conversation could not be deleted.', 'error')
+      }
+    },
+    [activeChatId, busy, chats, notify, refreshChats],
+  )
+
+  const renameChat = useCallback(
+    async (id: string, current: string) => {
+      const title = window.prompt('Rename this conversation', current)
+      if (title === null) return
+      if (!title.trim() || title.trim() === current) return
+
+      try {
+        const response = await fetch(`/api/chats/${id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: title.trim() }),
+        })
+        const data = (await response.json().catch(() => ({}))) as { error?: string }
+        if (!response.ok) throw new Error(data.error || 'Rename failed.')
+        await refreshChats()
+      } catch (error) {
+        notify(error instanceof Error ? error.message : 'The conversation could not be renamed.', 'error')
+      }
+    },
+    [notify, refreshChats],
+  )
+
+  const ask = useCallback(
+    async (raw: string) => {
+      const question = raw.trim()
+      if (!question || busy) return
+
+      if (!docs.length) {
+        setLibraryOpen(true)
+        requestAnimationFrame(() => fileInput.current?.click())
+        return
+      }
+
+      const history = messages
+        .filter((message) => !message.error && message.content.trim())
+        .map((message) => ({ role: message.role, content: message.content }))
+        .slice(-6)
+
+      const userId = newId()
+      const replyId = newId()
+      const chatIdAtRequest = activeChatId
+
+      setInput('')
+      setBusy(true)
+      setStatus('Waking the agent')
+      setMessages((previous) => [
+        ...previous,
+        { id: userId, role: 'user', content: question },
+        { id: replyId, role: 'assistant', content: '', streaming: true, trace: [] },
+      ])
+
+      const apply = (event: AgentEvent) => {
+        switch (event.type) {
+          case 'chat':
+            setActiveChatId(event.chatId)
+            window.history.replaceState(null, '', `/?chat=${encodeURIComponent(event.chatId)}`)
+            break
+          case 'status':
+            setStatus(event.text)
+            break
+          case 'trace': {
+            const { step, detail } = event
+            setMessages((previous) =>
+              previous.map((message) =>
+                message.id === replyId
+                  ? { ...message, trace: [...(message.trace ?? []), { step, detail }] }
+                  : message,
+              ),
+            )
+            break
+          }
+          case 'sources': {
+            const { sources } = event
+            setMessages((previous) =>
+              previous.map((message) => (message.id === replyId ? { ...message, sources } : message)),
+            )
+            break
+          }
+          case 'token': {
+            const { text } = event
+            setStatus(null)
+            setMessages((previous) =>
+              previous.map((message) =>
+                message.id === replyId ? { ...message, content: message.content + text } : message,
+              ),
+            )
+            break
+          }
+          case 'done': {
+            const { mode: answerMode, sources } = event
+            setMessages((previous) =>
+              previous.map((message) =>
+                message.id === replyId
+                  ? { ...message, streaming: false, mode: answerMode, sources }
+                  : message,
+              ),
+            )
+            break
+          }
+          case 'error': {
+            const { message } = event
+            setMessages((previous) =>
+              previous.map((entry) =>
+                entry.id === replyId
+                  ? { ...entry, streaming: false, error: true, content: message }
+                  : entry,
+              ),
+            )
+            break
+          }
+        }
+      }
+
+      try {
+        const response = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ question, history, chatId: chatIdAtRequest }),
+        })
+
+        if (!response.ok || !response.body) {
+          const detail = await response.text().catch(() => '')
+          let message = `Request failed (${response.status})`
+          try {
+            const parsed = JSON.parse(detail) as { error?: string }
+            if (parsed.error) message = parsed.error
+          } catch {
+            if (detail) message = detail.slice(0, 300)
+          }
+          throw new Error(message)
+        }
+
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+
+          buffer += decoder.decode(value, { stream: true })
+          const frames = buffer.split('\n\n')
+          buffer = frames.pop() ?? ''
+
+          for (const frame of frames) {
+            const line = frame.split('\n').find((candidate) => candidate.startsWith('data:'))
+            if (!line) continue
+            try {
+              apply(JSON.parse(line.slice(5)) as AgentEvent)
+            } catch {
+              // Skip malformed frame.
+            }
+          }
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Something went wrong.'
+        setMessages((previous) =>
+          previous.map((entry) =>
+            entry.id === replyId
+              ? { ...entry, streaming: false, error: true, content: message }
+              : entry,
+          ),
+        )
+        notify(message, 'error')
+      } finally {
+        setBusy(false)
+        setStatus(null)
+        setMessages((previous) =>
+          previous.map((entry) => (entry.id === replyId ? { ...entry, streaming: false } : entry)),
+        )
+        await refreshChats()
+        requestAnimationFrame(() => textareaRef.current?.focus())
+      }
+    },
+    [activeChatId, busy, docs.length, messages, notify, refreshChats],
+  )
+
+  const hasMessages = messages.length > 0
+  const latestTitle = chats.find((chat) => chat.id === activeChatId)?.title
+
+  return (
+    <div className="flex h-[100dvh] flex-col overflow-hidden">
+      <header className="z-30 shrink-0 border-b border-line bg-ink-950/85 backdrop-blur">
+        <div className="flex h-14 w-full items-center gap-3 px-3 sm:px-5">
+          <button
+            type="button"
+            onClick={() => setLibraryOpen((open) => !open)}
+            aria-label="Toggle workspace sidebar"
+            className="rounded-lg border border-line p-1.5 text-mist-400 md:hidden"
+          >
+            <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
+              <path d="M3 5h14M3 10h14M3 15h14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
+          </button>
+
+          <Link href="/" className="flex min-w-0 items-baseline gap-2.5" title="Agent RAG workspace">
+            <span className="font-serif text-[17px] tracking-tight text-mist-100">
+              Agent<span className="text-brass-400">RAG</span>
+            </span>
+            <span className="hidden text-[9.5px] font-medium uppercase tracking-[0.22em] text-mist-500 sm:inline">
+              AI Research Assistant
+            </span>
+          </Link>
+
+          <div className="ml-auto flex items-center gap-2.5">
+            <Link
+              href="/dashboard"
+              className="hidden rounded-lg border border-line px-2.5 py-1 text-[10.5px] text-mist-400 transition hover:border-brass-500/40 hover:text-brass-300 sm:inline"
+            >
+              Overview
+            </Link>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-[3px] text-[9px] font-semibold uppercase tracking-[0.12em] ${
+                mode === 'llm'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-brass-500/30 bg-brass-500/10 text-brass-300'
+              }`}
+              title={mode === 'llm' ? `Answers by ${chatModel}` : 'Local embeddings, extractive answers'}
+            >
+              <span className={`h-1 w-1 rounded-full ${mode === 'llm' ? 'bg-emerald-400' : 'bg-brass-400'}`} />
+              {mode === 'llm' ? 'Live' : 'Demo'}
+            </span>
+
+            <span className="hidden text-[10.5px] text-mist-500 lg:inline">
+              {docs.length} docs · {chunkCount} chunks
+            </span>
+
+            {hasMessages ? (
+              <button
+                type="button"
+                onClick={newChat}
+                disabled={busy}
+                className="rounded-lg border border-line px-2.5 py-1 text-[10.5px] text-mist-300 transition hover:border-brass-500/40 hover:text-brass-300 disabled:opacity-40"
+              >
+                New chat
+              </button>
+            ) : null}
+          </div>
+        </div>
+      </header>
+
+      {mode === 'demo' ? (
+        <div className="shrink-0 border-b border-brass-500/15 bg-brass-500/[0.05]">
+          <div className="flex w-full items-center gap-2 px-3 py-1.5 text-[10px] leading-relaxed text-brass-200/75 sm:px-5">
+            <p className="min-w-0">
+              Demo mode — local embeddings + extractive answers. Add{' '}
+              <code className="text-brass-200">OPENAI_API_KEY</code> to{' '}
+              <code className="text-brass-200">.env.local</code> for LLM synthesis and multi-round agent search.
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="relative flex min-h-0 flex-1">
+        {libraryOpen ? (
+          <button
+            type="button"
+            aria-label="Close workspace sidebar"
+            onClick={() => setLibraryOpen(false)}
+            className="fixed inset-0 z-30 bg-black/60 backdrop-blur-sm md:hidden"
+          />
+        ) : null}
+
+        <Library
+          docs={docs}
+          uploading={uploading}
+          uploadProgress={uploadProgress}
+          errors={uploadErrors}
+          chunkCount={chunkCount}
+          chats={chats}
+          activeChatId={activeChatId}
+          chatLoading={chatLoading}
+          onPick={() => fileInput.current?.click()}
+          onUpload={upload}
+          onDelete={(id) => void removeDoc(id)}
+          onOpenDoc={setDetailId}
+          onSelectChat={(id) => void openChat(id)}
+          onDeleteChat={(id) => void removeChat(id)}
+          onRenameChat={(id, title) => void renameChat(id, title)}
+          onNewChat={newChat}
+          onClearErrors={() => setUploadErrors([])}
+          onClose={libraryOpen ? () => setLibraryOpen(false) : undefined}
+          className={`fixed inset-y-0 left-0 z-40 w-[86%] max-w-[330px] transition-transform duration-200 md:static md:z-auto md:w-[310px] md:shrink-0 md:translate-x-0 ${
+            libraryOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
+          }`}
+        />
+
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div ref={scrollRef} className="scroll-area min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-7">
+            <div className="mx-auto w-full max-w-3xl">
+              {chatLoading ? (
+                <div className="flex min-h-[50vh] items-center justify-center gap-2.5 text-[12px] text-mist-400">
+                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-brass-500/30 border-t-brass-400" />
+                  Loading conversation…
+                </div>
+              ) : hasMessages ? (
+                <div className="space-y-7">
+                  {latestTitle && activeChatId ? (
+                    <p className="border-b border-line-soft pb-2 text-[9.5px] font-semibold uppercase tracking-[0.18em] text-mist-500">
+                      {latestTitle}
+                    </p>
+                  ) : null}
+                  {messages.map((message) => (
+                    <ChatMessage
+                      key={message.id}
+                      role={message.role}
+                      content={message.content}
+                      sources={message.sources}
+                      trace={message.trace}
+                      streaming={message.streaming}
+                      error={message.error}
+                      status={message.streaming ? status : null}
+                      onOpenSource={setViewer}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className="flex min-h-[58vh] flex-col justify-center py-8">
+                  <p className="text-[9.5px] font-semibold uppercase tracking-[0.24em] text-brass-400/80">
+                    Agentic RAG · page-level citations
+                  </p>
+                  <h1 className="mt-3 font-serif text-[2.15rem] leading-[1.12] text-mist-100 sm:text-[2.75rem]">
+                    Ask across your
+                    <br />
+                    <span className="text-brass-300">entire library.</span>
+                  </h1>
+                  <p className="mt-4 max-w-xl text-[13.5px] leading-relaxed text-mist-400">
+                    Upload papers and reports. The agent plans the search, reads across documents, fills its own
+                    gaps, and answers with citations you can open at the exact page.
+                  </p>
+
+                  <div className="mt-7 grid gap-2 sm:grid-cols-3">
+                    {[
+                      { k: '01', t: 'Upload', d: 'PDF, TXT or Markdown' },
+                      { k: '02', t: 'Agent searches', d: 'Hybrid vector + keyword' },
+                      { k: '03', t: 'Verify', d: 'Every claim cited by page' },
+                    ].map((step) => (
+                      <div key={step.k} className="rounded-xl border border-line-soft bg-ink-900/50 px-3 py-2.5">
+                        <span className="text-[9px] font-semibold tracking-[0.14em] text-brass-400/70">{step.k}</span>
+                        <p className="mt-1 text-[11.5px] font-medium text-mist-200">{step.t}</p>
+                        <p className="text-[10px] text-mist-500">{step.d}</p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {docs.length ? (
+                    <div className="mt-7">
+                      <p className="mb-2 text-[9.5px] font-semibold uppercase tracking-[0.18em] text-mist-500">
+                        Try asking
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        {SAMPLES.map((sample) => (
+                          <button
+                            key={sample}
+                            type="button"
+                            onClick={() => void ask(sample)}
+                            className="rounded-full border border-line bg-ink-900/40 px-3 py-1.5 text-[11.5px] text-mist-300 transition hover:border-brass-500/50 hover:text-brass-200"
+                          >
+                            {sample}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-7">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLibraryOpen(true)
+                          fileInput.current?.click()
+                        }}
+                        className="inline-flex items-center gap-2 rounded-xl border border-brass-500/30 bg-brass-500/10 px-3.5 py-2 text-[12px] font-medium text-brass-200 transition hover:border-brass-400/60 hover:bg-brass-500/15"
+                      >
+                        <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" aria-hidden>
+                          <path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                        </svg>
+                        Add your first document
+                      </button>
+                      <p className="mt-2 text-[10.5px] text-mist-500">
+                        A paper, a report, a thesis — anything with selectable text.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="shrink-0 border-t border-line bg-ink-950/80 px-4 py-3 sm:px-7">
+            <form
+              onSubmit={(event) => {
+                event.preventDefault()
+                void ask(input)
+              }}
+              className="mx-auto flex w-full max-w-3xl items-end gap-2 rounded-2xl border border-line bg-ink-800/70 p-1.5 transition focus-within:border-brass-500/50"
+            >
+              <textarea
+                ref={textareaRef}
+                value={input}
+                onChange={(event) => setInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault()
+                    void ask(input)
+                  }
+                }}
+                rows={1}
+                placeholder={docs.length ? 'Ask across your documents…' : 'Upload a document to start asking…'}
+                className="scroll-area max-h-[168px] min-h-[38px] flex-1 resize-none bg-transparent px-2.5 py-2 text-[13.5px] leading-relaxed text-mist-100 outline-none placeholder:text-mist-500"
+              />
+              <button
+                type="submit"
+                disabled={!input.trim() || busy}
+                aria-label="Send question"
+                className="mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brass-400 text-ink-950 transition hover:bg-brass-300 disabled:cursor-not-allowed disabled:bg-ink-700 disabled:text-mist-500"
+              >
+                {busy ? (
+                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-ink-950/30 border-t-ink-950" />
+                ) : (
+                  <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
+                    <path d="M3 10 17 3l-4 14-3.2-5.2L3 10Z" fill="currentColor" />
+                  </svg>
+                )}
+              </button>
+            </form>
+
+            <p className="mx-auto mt-1.5 flex w-full max-w-3xl items-center justify-between gap-2 text-[9.5px] text-mist-500">
+              <span>Enter to send · Shift + Enter for a new line</span>
+              <span className="hidden sm:inline">Verify important claims against the cited page.</span>
+            </p>
+          </div>
+        </main>
+      </div>
+
+      <input
+        ref={fileInput}
+        type="file"
+        accept=".pdf,.txt,.md,.markdown,application/pdf,text/plain,text/markdown"
+        multiple
+        hidden
+        onChange={(event) => {
+          const files = Array.from(event.target.files ?? [])
+          event.target.value = ''
+          if (files.length) upload(files)
+        }}
+      />
+
+      {detailId ? <DocumentDetail docId={detailId} onClose={() => setDetailId(null)} onDelete={(id) => void removeDoc(id)} /> : null}
+      {viewer ? <Viewer source={viewer} onClose={() => setViewer(null)} /> : null}
+      <Toasts toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  )
+}
