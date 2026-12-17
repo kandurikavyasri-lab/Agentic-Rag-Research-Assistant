@@ -156,7 +156,8 @@ def create_app() -> FastAPI:
                 httponly=False,
                 path="/",
                 secure=settings.cookie_secure,
-                samesite="lax",
+                # Cross-site frontend/backend deployments need SameSite=None; Secure.
+                samesite="none" if settings.cookie_secure else "lax",
                 **({"domain": settings.cookie_domain} if settings.cookie_domain else {}),
             )
         return response
