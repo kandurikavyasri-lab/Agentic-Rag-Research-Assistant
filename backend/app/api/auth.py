@@ -27,7 +27,9 @@ def _cookie_args() -> dict[str, Any]:
     return {
         "path": "/",
         "secure": settings.cookie_secure,
-        "samesite": "lax",
+        # Cross-site frontend/backend deployments (Cloudflare Pages + Render) need
+        # SameSite=None; Secure. Local HTTP dev uses Lax.
+        "samesite": "none" if settings.cookie_secure else "lax",
         **({"domain": settings.cookie_domain} if settings.cookie_domain else {}),
     }
 

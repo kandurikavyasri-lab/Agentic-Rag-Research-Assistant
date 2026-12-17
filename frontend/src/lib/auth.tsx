@@ -39,13 +39,20 @@ const DEFAULT_CONFIG: AuthConfig = {
 
 const AuthContext = createContext<AuthState | null>(null)
 
+const API_BASE = (import.meta.env.VITE_API_BASE || '').replace(/\/$/, '')
 let csrfToken = ''
 let bootstrapPromise: Promise<void> | null = null
+
+export function apiUrl(path: string): string {
+  if (!API_BASE) return path
+  if (/^https?:\/\//i.test(path)) return path
+  return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`
+}
 
 /** Fetch and cache the signed CSRF token before any state-changing request. */
 export function bootstrapCsrf(): Promise<void> {
   if (!bootstrapPromise) {
-    bootstrapPromise = fetch('/api/auth/csrf', { credentials: 'include', cache: 'no-store' })
+    bootstrapPromise = fetch(apiUrl('/api/auth/csrf'), { credentials: 'include', cache: 'no-store' })
       .then((response) => (response.ok ? response.json() : {}))
       .then((data: { csrfToken?: string }) => {
         csrfToken = data.csrfToken || ''
@@ -69,7 +76,8 @@ export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {})
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && csrfToken) {
     headers.set('X-CSRF-Token', csrfToken)
   }
-  return fetch(input, { ...init, headers, credentials: 'include' })
+  const resolved = typeof input === 'string' ? apiUrl(input) : input
+  return fetch(resolved, { ...init, headers, credentials: 'include' })
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
