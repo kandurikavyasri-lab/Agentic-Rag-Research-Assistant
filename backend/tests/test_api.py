@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.services import db as sql_db
+from app.services.auth import clear_auth_caches
 from conftest import TEST_PASSWORD, AuthTestClient, authenticated_client
 from app.services.embeddings import clear_embedding_cache
 from app.services.language import insufficient_message
@@ -59,6 +60,7 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     get_settings.cache_clear()
     clear_embedding_cache()
     clear_vector_store_cache()
+    clear_auth_caches()
     sql_db.initialize()
     _truncate_tables()
     return directory

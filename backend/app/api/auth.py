@@ -68,8 +68,8 @@ async def _json_body(request: Request) -> dict:
 def _auth_rate_limit(request: Request, key: str) -> None:
     settings = get_settings()
     ip, _ = _client_info(request)
-    auth_service.rate_limit(f"auth:ip:{ip}", settings.auth_rate_limit, settings.auth_rate_window_seconds)
-    auth_service.rate_limit(
+    auth_service.memory_rate_limit(f"auth:ip:{ip}", settings.auth_rate_limit, settings.auth_rate_window_seconds)
+    auth_service.memory_rate_limit(
         f"auth:{key}:{key}", settings.auth_rate_limit, settings.auth_rate_window_seconds
     )
 
@@ -107,12 +107,12 @@ async def register(request: Request) -> JSONResponse:
     password = payload.get("password")
     name = str(payload.get("name") or "")
     try:
-        auth_service.rate_limit(
+        auth_service.memory_rate_limit(
             f"auth:ip:{_client_info(request)[0]}",
             settings.auth_rate_limit,
             settings.auth_rate_window_seconds,
         )
-        auth_service.rate_limit(
+        auth_service.memory_rate_limit(
             f"auth:reg:{auth_service.normalize_email(email)[:120]}",
             settings.auth_rate_limit,
             settings.auth_rate_window_seconds,
@@ -134,7 +134,6 @@ async def register(request: Request) -> JSONResponse:
         auth_service.audit(
             user["id"], "register", {"provider": "password"}, *_client_info(request)
         )
-        auth_service.touch_login(user["id"])
     except AuthError as exc:
         return _error(exc)
 
@@ -157,20 +156,20 @@ async def login(request: Request) -> JSONResponse:
     password = payload.get("password")
     ip, user_agent = _client_info(request)
     try:
-        auth_service.rate_limit(
+        auth_service.memory_rate_limit(
             f"auth:ip:{ip}", settings.auth_rate_limit, settings.auth_rate_window_seconds
         )
-        auth_service.rate_limit(
+        auth_service.memory_rate_limit(
             f"auth:login:{auth_service.normalize_email(email)[:120]}",
             settings.auth_rate_limit,
             settings.auth_rate_window_seconds,
         )
         if not isinstance(password, str):
             raise AuthError("Invalid email or password.", status_code=401)
-        user = auth_service.get_user_by_email(email)
-        # The public user dict deliberately omits the hash; compare against the
-        # stored hash directly to keep the check constant-time for unknown users.
-        if user is None or not _password_matches(email, password):
+        # One query returns both the public user and the stored hash. Unknown
+        # users still pay the Argon2 cost so timing does not reveal them.
+        user, stored_hash = auth_service.get_auth_user_by_email(email)
+        if user is None or not auth_service.verify_password(password, stored_hash):
             auth_service.audit(
                 None,
                 "login_failed",
@@ -184,7 +183,6 @@ async def login(request: Request) -> JSONResponse:
         if settings.require_email_verification and not user["emailVerified"]:
             raise AuthError("Verify your email before signing in.", status_code=403, code="verify_email")
         session_token = auth_service.create_session(user["id"], ip, user_agent, settings)
-        auth_service.touch_login(user["id"])
         auth_service.audit(user["id"], "login", {"provider": "password"}, ip, user_agent)
     except AuthError as exc:
         return _error(exc)
@@ -192,27 +190,6 @@ async def login(request: Request) -> JSONResponse:
     response = JSONResponse({"user": user})
     _set_session(response, session_token)
     return response
-
-
-def _password_matches(email: str, password: str) -> bool:
-    connection = None
-    try:
-        from ..services import db as sql_db
-
-        connection = sql_db.connection()
-        cursor = connection.cursor(dictionary=True)
-        try:
-            cursor.execute(
-                "SELECT password_hash FROM users WHERE email_normalized = %s",
-                (auth_service.normalize_email(email),),
-            )
-            row = cursor.fetchone()
-        finally:
-            cursor.close()
-        return auth_service.verify_password(password, row["password_hash"] if row else None)
-    finally:
-        if connection is not None:
-            connection.close()
 
 
 @router.post("/api/auth/logout")
@@ -246,10 +223,10 @@ async def reset_request(request: Request) -> JSONResponse:
     email = str(payload.get("email") or "").strip()
     ip, user_agent = _client_info(request)
     try:
-        auth_service.rate_limit(
+        auth_service.memory_rate_limit(
             f"auth:resetip:{ip}", settings.auth_rate_limit, settings.auth_rate_window_seconds
         )
-        auth_service.rate_limit(
+        auth_service.memory_rate_limit(
             f"auth:reset:{auth_service.normalize_email(email)[:120]}",
             settings.auth_rate_limit,
             settings.auth_rate_window_seconds,
@@ -328,7 +305,6 @@ def google_callback(request: Request) -> Response:
         )
         ip, user_agent = _client_info(request)
         session_token = auth_service.create_session(user["id"], ip, user_agent, settings)
-        auth_service.touch_login(user["id"])
         auth_service.audit(
             user["id"], "register" if created else "login",
             {"provider": "google"}, ip, user_agent,

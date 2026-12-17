@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import smtplib
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -29,6 +30,15 @@ _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
 _hasher = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2)
 # Used so unknown-user logins take a comparable amount of time.
 _DUMMY_HASH = _hasher.hash("not-a-real-password-9f3a7c2b")
+
+# In-process caches. A Render free service runs a single worker, so these remove
+# most TiDB round trips from ordinary requests without any extra infrastructure.
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, tuple[int, int]] = {}
+_SESSION_CACHE: dict[str, tuple[float, str, dict | None]] = {}
+_USER_CACHE: dict[str, tuple[float, dict]] = {}
+_SESSION_CACHE_TTL = 60.0
+_USER_CACHE_TTL = 300.0
 
 
 class AuthError(Exception):
@@ -147,6 +157,57 @@ def get_user(user_id: str | None) -> dict | None:
     return _user(_one("SELECT * FROM users WHERE id = %s", (user_id,)))
 
 
+def memory_rate_limit(bucket: str, limit: int, window_seconds: int) -> None:
+    """Fast in-process fixed-window limiter (no database round trip)."""
+    limit = max(1, int(limit))
+    window = max(1, int(window_seconds))
+    now = int(time.time())
+    start = (now // window) * window
+    key = bucket[:255]
+    with _RATE_LOCK:
+        if len(_RATE_BUCKETS) > 10000:
+            for name, (window_start, _) in list(_RATE_BUCKETS.items()):
+                if window_start + window <= now:
+                    _RATE_BUCKETS.pop(name, None)
+        previous_start, hits = _RATE_BUCKETS.get(key, (start, 0))
+        hits = hits + 1 if previous_start == start else 1
+        _RATE_BUCKETS[key] = (start, hits)
+    if hits > limit:
+        raise AuthError("Too many attempts. Please wait a moment and try again.", status_code=429)
+
+
+def clear_auth_caches() -> None:
+    """Tests use this between cases; a server restart also starts empty."""
+    with _RATE_LOCK:
+        _RATE_BUCKETS.clear()
+    _SESSION_CACHE.clear()
+    _USER_CACHE.clear()
+
+
+def _invalidate_user(user_id: str) -> None:
+    _USER_CACHE.pop(user_id, None)
+    for key, (_, cached_user_id, _) in list(_SESSION_CACHE.items()):
+        if cached_user_id == user_id:
+            _SESSION_CACHE.pop(key, None)
+
+
+def _cached_user(user_id: str) -> dict | None:
+    now = time.monotonic()
+    cached = _USER_CACHE.get(user_id)
+    if cached is not None and now - cached[0] < _USER_CACHE_TTL:
+        return cached[1]
+    user = get_user(user_id)
+    if user is not None:
+        _USER_CACHE[user_id] = (now, user)
+    return user
+
+
+def get_auth_user_by_email(email: str) -> tuple[dict | None, str | None]:
+    """Fetch public user fields and password hash in one database query."""
+    row = _one("SELECT * FROM users WHERE email_normalized = %s", (normalize_email(email),))
+    return _user(row), str(row["password_hash"]) if row and row.get("password_hash") else None
+
+
 def current_user(request) -> dict | None:
     return getattr(request.state, "user", None)
 
@@ -203,7 +264,16 @@ def create_user(
         if "uq_users_email" in str(exc).lower() or "duplicate" in str(exc).lower():
             raise AuthError("An account with that email already exists.", status_code=409) from exc
         raise
-    return get_user(user_id)  # type: ignore[return-value]
+    return {
+        "id": user_id,
+        "email": normalized,
+        "name": clean_name,
+        "emailVerified": bool(email_verified),
+        "status": "active",
+        "isLegacy": False,
+        "hasPassword": password is not None,
+        "createdAt": utc_iso(),
+    }
 
 
 def link_google_sub(user_id: str, sub: str) -> None:
@@ -228,15 +298,18 @@ def google_user(email: str, sub: str, name: str) -> tuple[dict, bool]:
 
 def set_user_status(user_id: str, status: str) -> None:
     _exec("UPDATE users SET status = %s WHERE id = %s", (status, user_id))
+    _invalidate_user(user_id)
 
 
 def mark_email_verified(user_id: str) -> None:
     _exec("UPDATE users SET email_verified = 1 WHERE id = %s", (user_id,))
+    _invalidate_user(user_id)
 
 
 def set_password(user_id: str, password: str) -> None:
     validate_password(password)
     _exec("UPDATE users SET password_hash = %s WHERE id = %s", (hash_password(password), user_id))
+    _invalidate_user(user_id)
 
 
 def touch_login(user_id: str) -> None:
@@ -260,28 +333,46 @@ def get_session(token: str | None, settings: Settings | None = None) -> dict | N
     if not token or len(token) > 256:
         return None
     settings = settings or get_settings()
+    key = token_hash(token)
+    now_mono = time.monotonic()
+    cached = _SESSION_CACHE.get(key)
+    if cached is not None and now_mono - cached[0] < _SESSION_CACHE_TTL:
+        return cached[2]
+
     row = _one(
         "SELECT * FROM sessions WHERE token_hash = %s AND revoked = 0 AND expires_at > %s",
-        (token_hash(token), int(time.time())),
+        (key, int(time.time())),
     )
     if row is None:
+        _SESSION_CACHE[key] = (now_mono, "", None)
         return None
     now = int(time.time())
     idle = max(60, settings.session_idle_timeout_minutes * 60)
-    if now - int(row["last_seen_at"]) > idle:
+    if now - int(row["last_seen_at"] or 0) > idle:
         revoke_session(token)
         return None
-    _exec("UPDATE sessions SET last_seen_at = %s WHERE token_hash = %s", (now, token_hash(token)))
-    return get_user(str(row["user_id"]))
+    # Only write when the timestamp is actually stale; a page load fires many
+    # API calls and every one used to update this row in TiDB.
+    if now - int(row["last_seen_at"] or 0) >= 60:
+        _exec("UPDATE sessions SET last_seen_at = %s WHERE token_hash = %s", (now, key))
+    user_id = str(row["user_id"])
+    user = _cached_user(user_id)
+    _SESSION_CACHE[key] = (now_mono, user_id, user)
+    return user
 
 
 def revoke_session(token: str | None) -> None:
     if token:
-        _exec("UPDATE sessions SET revoked = 1 WHERE token_hash = %s", (token_hash(token),))
+        key = token_hash(token)
+        _exec("UPDATE sessions SET revoked = 1 WHERE token_hash = %s", (key,))
+        _SESSION_CACHE.pop(key, None)
 
 
 def revoke_all_sessions(user_id: str) -> None:
     _exec("UPDATE sessions SET revoked = 1 WHERE user_id = %s", (user_id,))
+    for key, (_, cached_user_id, _) in list(_SESSION_CACHE.items()):
+        if cached_user_id == user_id:
+            _SESSION_CACHE.pop(key, None)
 
 
 def purge_expired() -> None:
@@ -289,6 +380,8 @@ def purge_expired() -> None:
     _exec("DELETE FROM sessions WHERE expires_at <= %s", (now,))
     _exec("DELETE FROM auth_tokens WHERE expires_at <= %s OR used_at IS NOT NULL", (now,))
     _exec("DELETE FROM rate_counters WHERE window_start < %s", (now - 86400,))
+    _SESSION_CACHE.clear()
+    _USER_CACHE.clear()
 
 
 def create_auth_token(user_id: str, kind: str, settings: Settings | None = None) -> str:
@@ -352,22 +445,28 @@ def audit(
     ip: str = "",
     user_agent: str = "",
 ) -> None:
-    try:
-        _exec(
-            """INSERT INTO audit_logs (user_id, action, detail, ip, user_agent, created_at)
-               VALUES (%s, %s, %s, %s, %s, %s)""",
-            (
-                user_id,
-                action[:80],
-                json.dumps(detail or {}, ensure_ascii=False) if detail else None,
-                ip[:64],
-                user_agent[:512],
-                utc_iso(),
-            ),
-        )
-    except Exception:
-        # Auditing must never break a legitimate request.
-        pass
+    # Auditing must never add latency to a login or page load. Write it in a
+    # background thread; a lost audit row is preferable to a slow sign-in.
+    values = (
+        user_id,
+        action[:80],
+        json.dumps(detail or {}, ensure_ascii=False) if detail else None,
+        ip[:64],
+        user_agent[:512],
+        utc_iso(),
+    )
+
+    def write() -> None:
+        try:
+            _exec(
+                """INSERT INTO audit_logs (user_id, action, detail, ip, user_agent, created_at)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                values,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=write, daemon=True).start()
 
 
 def _b64(data: bytes) -> str:

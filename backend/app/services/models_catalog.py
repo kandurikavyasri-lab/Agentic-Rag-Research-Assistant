@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import time
 from dataclasses import dataclass
 
 import httpx
@@ -89,8 +91,7 @@ async def fetch_openrouter_free_models() -> list[ModelOption]:
     return models[:40]
 
 
-async def list_free_models(settings: Settings | None = None) -> dict:
-    settings = settings or get_settings()
+async def _build_models_payload(settings: Settings) -> dict:
     source = "fallback"
     openrouter_models: list[ModelOption] = []
     try:
@@ -136,6 +137,31 @@ async def list_free_models(settings: Settings | None = None) -> dict:
         "defaultModel": settings.llm_model,
         "defaultProvider": settings.llm_provider,
     }
+
+
+_MODELS_CACHE_TTL = 600.0
+_MODELS_CACHE: dict[str, tuple[float, dict]] = {}
+_MODELS_LOCK = asyncio.Lock()
+
+
+async def list_free_models(settings: Settings | None = None) -> dict:
+    """Cache the OpenRouter catalog for 10 minutes instead of fetching on every call."""
+    settings = settings or get_settings()
+    key = f"{settings.llm_provider}|{settings.llm_model}"
+    cached = _MODELS_CACHE.get(key)
+    if cached is not None and time.monotonic() - cached[0] < _MODELS_CACHE_TTL:
+        return cached[1]
+    async with _MODELS_LOCK:
+        cached = _MODELS_CACHE.get(key)
+        if cached is not None and time.monotonic() - cached[0] < _MODELS_CACHE_TTL:
+            return cached[1]
+        payload = await _build_models_payload(settings)
+        _MODELS_CACHE[key] = (time.monotonic(), payload)
+        return payload
+
+
+def clear_models_cache() -> None:
+    _MODELS_CACHE.clear()
 
 
 def allowed_model_ids(models_payload: dict) -> set[str]:

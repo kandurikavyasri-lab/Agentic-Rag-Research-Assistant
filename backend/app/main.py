@@ -13,7 +13,7 @@ from .config import get_settings
 from .services import auth as auth_service
 from .services import db as sql_db
 from .services.documents import DocumentStore
-from .services.vectorstore import get_vector_store
+from .services.embeddings import embedding_model_id
 
 PUBLIC_PATHS = {
     "/api/health",
@@ -137,7 +137,7 @@ def create_app() -> FastAPI:
 
         try:
             identity = user["id"] if user else f"ip:{_client_ip(request)}"
-            auth_service.rate_limit(
+            auth_service.memory_rate_limit(
                 f"api:{identity}", settings.api_rate_limit, settings.api_rate_window_seconds
             )
         except auth_service.AuthError as exc:
@@ -178,7 +178,7 @@ def create_app() -> FastAPI:
             "status": "ok",
             "time": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "mode": "llm" if settings.llm_enabled else "demo",
-            "embeddingModel": get_vector_store(settings).embeddings.model_id,
+            "embeddingModel": embedding_model_id(settings),
         }
 
     return app

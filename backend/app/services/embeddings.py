@@ -27,6 +27,17 @@ def _normalise(vector: list[float]) -> list[float]:
     return [round(value / norm, 5) for value in vector]
 
 
+def embedding_model_id(settings: Settings) -> str:
+    """Model identifier without loading any embedding model or vector store."""
+    backend = settings.embedding_backend
+    if backend == "hash":
+        return f"local:hash-{LOCAL_DIM}"
+    if backend == "gemini":
+        model = settings.embedding_model.strip().removeprefix("models/")
+        return f"gemini:{model}:{int(settings.embedding_dimensions)}d"
+    return f"sentence-transformers:{settings.embedding_model.split('/')[-1]}"
+
+
 class HashEmbeddings(Embeddings):
     """Deterministic offline embeddings used for tests and explicit fallback."""
 
@@ -150,13 +161,7 @@ class EmbeddingService:
 
     @property
     def model_id(self) -> str:
-        backend = self.settings.embedding_backend
-        if backend == "hash":
-            return f"local:hash-{LOCAL_DIM}"
-        if backend == "gemini":
-            model = self.settings.embedding_model.strip().removeprefix("models/")
-            return f"gemini:{model}:{int(self.settings.embedding_dimensions)}d"
-        return f"sentence-transformers:{self.settings.embedding_model.split('/')[-1]}"
+        return embedding_model_id(self.settings)
 
     def _load(self) -> Embeddings:
         if self._model is not None:
