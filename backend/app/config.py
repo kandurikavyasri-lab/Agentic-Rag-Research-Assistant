@@ -33,13 +33,25 @@ class Settings(BaseSettings):
         default=BACKEND_DIR / "data",
         validation_alias=AliasChoices("AGENT_RAG_DATA_DIR", "DATA_DIR"),
     )
-    embedding_backend: Literal["sentence-transformers", "hash"] = Field(
-        default="sentence-transformers",
+    embedding_backend: Literal["gemini", "sentence-transformers", "hash"] = Field(
+        default="gemini",
         validation_alias=AliasChoices("AGENT_RAG_EMBEDDING_BACKEND", "EMBEDDING_BACKEND"),
     )
     embedding_model: str = Field(
-        default="sentence-transformers/all-MiniLM-L6-v2",
+        default="gemini-embedding-001",
         validation_alias=AliasChoices("AGENT_RAG_EMBEDDING_MODEL", "EMBEDDING_MODEL"),
+    )
+    embedding_dimensions: int = Field(
+        default=768,
+        validation_alias=AliasChoices("AGENT_RAG_EMBEDDING_DIMENSIONS", "EMBEDDING_DIMENSIONS"),
+    )
+    embedding_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("AGENT_RAG_EMBEDDING_BASE_URL", "GEMINI_EMBEDDING_BASE_URL"),
+    )
+    embedding_batch_size: int = Field(
+        default=64,
+        validation_alias=AliasChoices("AGENT_RAG_EMBEDDING_BATCH_SIZE", "EMBEDDING_BATCH_SIZE"),
     )
     chroma_collection: str = Field(
         default="agent-rag",
@@ -53,7 +65,7 @@ class Settings(BaseSettings):
         default=0.45,
         validation_alias=AliasChoices("RELEVANCE_THRESHOLD", "AGENT_RAG_RELEVANCE_THRESHOLD"),
     )
-    max_rounds: int = Field(default=2, validation_alias=AliasChoices("MAX_ROUNDS", "AGENT_RAG_MAX_ROUNDS"))
+    max_rounds: int = Field(default=1, validation_alias=AliasChoices("MAX_ROUNDS", "AGENT_RAG_MAX_ROUNDS"))
     max_file_mb: int = Field(default=32, validation_alias=AliasChoices("MAX_FILE_MB", "AGENT_RAG_MAX_FILE_MB"))
     max_files_per_upload: int = Field(
         default=20,
@@ -160,6 +172,24 @@ class Settings(BaseSettings):
         if self.llm_provider.strip().lower() == "ollama":
             return bool(self.llm_base_url.strip() and self.llm_model.strip())
         return bool(self.llm_api_key.strip())
+
+    @property
+    def embedding_api_base(self) -> str:
+        """Base URL for the Gemini generate/embed REST API."""
+        configured = self.embedding_base_url.strip().rstrip("/")
+        if configured:
+            return configured
+        llm_base = self.llm_base_url.strip().rstrip("/")
+        if "generativelanguage.googleapis.com" in llm_base:
+            if llm_base.endswith("/v1beta/openai"):
+                return llm_base[: -len("/openai")]
+            if "/v1beta" in llm_base:
+                return llm_base[: llm_base.index("/v1beta") + len("/v1beta")]
+        return "https://generativelanguage.googleapis.com/v1beta"
+
+    @property
+    def embedding_batch_size_value(self) -> int:
+        return max(1, min(100, int(self.embedding_batch_size)))
 
     @property
     def allowed_origins(self) -> list[str]:

@@ -27,10 +27,30 @@ class VectorStore:
         self.path.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._client = chromadb.PersistentClient(path=str(self.path))
-        self._collection = self._client.get_or_create_collection(
+        self._collection = self._ensure_collection()
+
+    def _collection_metadata(self) -> dict:
+        return {
+            "hnsw:space": "cosine",
+            "embedding_model": self.embeddings.model_id,
+        }
+
+    def _ensure_collection(self):
+        metadata = self._collection_metadata()
+        collection = self._client.get_or_create_collection(
             name=self.settings.chroma_collection,
-            metadata={"hnsw:space": "cosine", "embedding_model": self.embeddings.model_id},
+            metadata=metadata,
         )
+        existing = collection.metadata or {}
+        if existing.get("embedding_model") != metadata["embedding_model"]:
+            # Embedding spaces are not compatible. Recreate instead of mixing vector
+            # dimensions/models, which would break dense retrieval after a switch.
+            self._client.delete_collection(self.settings.chroma_collection)
+            collection = self._client.get_or_create_collection(
+                name=self.settings.chroma_collection,
+                metadata=metadata,
+            )
+        return collection
 
     @property
     def collection(self):
@@ -48,10 +68,7 @@ class VectorStore:
                 self._client.delete_collection(self.settings.chroma_collection)
             except Exception:
                 pass
-            self._collection = self._client.get_or_create_collection(
-                name=self.settings.chroma_collection,
-                metadata={"hnsw:space": "cosine", "embedding_model": self.embeddings.model_id},
-            )
+            self._collection = self._ensure_collection()
 
     def add_chunks(self, chunks: list[StoredChunk]) -> None:
         if not chunks:

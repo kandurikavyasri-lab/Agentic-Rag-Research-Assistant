@@ -6,11 +6,10 @@ pydantic-settings>=2.7
 python-dotenv>=1.0
 
 # Embeddings + vector store
-sentence-transformers>=3.4
+# Gemini embeddings use the REST API. No local torch/sentence-transformers model.
 chromadb>=1.0,<2
 langchain>=0.3,<2
 langchain-chroma>=0.2
-langchain-huggingface>=0.3
 
 # Optional hosted LLM (OpenAI-compatible)
 langchain-openai>=0.3

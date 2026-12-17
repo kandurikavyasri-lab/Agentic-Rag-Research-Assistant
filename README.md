@@ -9,7 +9,7 @@ The current application is:
 - **Frontend:** React 19 + Vite 8 + TypeScript + Tailwind CSS 4
 - **Backend:** Python 3.13 + FastAPI
 - **PDF extraction:** PyMuPDF (page-preserving)
-- **Embeddings:** sentence-transformers (`all-MiniLM-L6-v2`) by default, with a deterministic
+- **Embeddings:** Gemini REST embeddings (`gemini-embedding-001`) by default, with a deterministic
   hash backend for offline tests
 - **Vector store:** ChromaDB
 - **Answer generation:** configurable OpenAI-compatible LLM through LangChain; a deterministic
@@ -41,7 +41,7 @@ as a reference until you decide to remove it. Its historical README is preserved
 │  │     ├─ db.py                 MySQL connection pool and schema bootstrap
 │  │     ├─ pdf.py                PyMuPDF extraction and validation
 │  │     ├─ chunking.py           page-preserving overlapping chunker
-│  │     ├─ embeddings.py         sentence-transformers / hash embeddings
+│  │     ├─ embeddings.py         Gemini / hash embeddings
 │  │     ├─ vectorstore.py        persistent ChromaDB collection
 │  │     ├─ bm25.py               lexical scoring
 │  │     ├─ retrieval.py          hybrid dense + BM25 ranking
@@ -89,8 +89,8 @@ as a reference until you decide to remove it. Its historical README is preserved
   winget install -e --id Microsoft.VCRedist.2015+.x64
   ```
 
-The first embedding run downloads the `sentence-transformers/all-MiniLM-L6-v2` model
-(approximately 90 MB) from Hugging Face. After that it is cached locally.
+The default deployment uses the Gemini embedding API, so no local model download is needed.
+Set `AGENT_RAG_EMBEDDING_BACKEND=sentence-transformers` only if you explicitly want local embeddings.
 
 ---
 
@@ -189,14 +189,15 @@ keys. Start from [`backend/.env.example`](backend/.env.example). The MySQL conne
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `AGENT_RAG_DATA_DIR` | `backend/data` | Original files and Chroma index (metadata/chat in MySQL) |
-| `AGENT_RAG_EMBEDDING_BACKEND` | `sentence-transformers` | `sentence-transformers` or `hash` |
-| `AGENT_RAG_EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Hugging Face embedding model |
+| `AGENT_RAG_EMBEDDING_BACKEND` | `gemini` | `gemini`, `sentence-transformers` (optional), or `hash` |
+| `AGENT_RAG_EMBEDDING_MODEL` | `gemini-embedding-001` | Gemini embedding model id |
+| `AGENT_RAG_EMBEDDING_DIMENSIONS` | `768` | Gemini embedding output dimensions |
 | `AGENT_RAG_CHROMA_COLLECTION` | `agent-rag` | Chroma collection name |
 | `RETRIEVE_TOP_K` | `8` | Ranked passages per query |
 | `HYBRID_DENSE_WEIGHT` | `0.6` | Dense share of the hybrid score |
 | `HYBRID_LEXICAL_WEIGHT` | `0.4` | BM25 share of the hybrid score |
 | `RELEVANCE_THRESHOLD` | `0.45` | Minimum evidence score before citing |
-| `MAX_ROUNDS` | `2` | Live-mode retrieval/critique rounds |
+| `MAX_ROUNDS` | `1` | Live-mode retrieval/critique rounds (1 is fastest) |
 | `MAX_FILE_MB` | `32` | Per-file upload limit |
 | `MAX_FILES_PER_UPLOAD` | `20` | Files per upload request |
 | `LLM_PROVIDER` | `openrouter` | `openrouter`, `groq`, or `ollama` (local/free) |
@@ -368,10 +369,11 @@ winget install -e --id Microsoft.VCRedist.2015+.x64
 
 `requirements.txt` pins `pymupdf>=1.25,<2`; PyMuPDF 2.x was not usable with this machine's runtime.
 
-**The first upload is slow**
+**Uploads are slow**
 
-The first call downloads the sentence-transformers model. Later uploads use the cache in
-`~/.cache/huggingface`.
+With the default Gemini embeddings, upload speed depends on the Gemini API and your network.
+Switching embedding models changes the vector space; the app recreates the local Chroma collection
+automatically, so re-upload documents after changing `AGENT_RAG_EMBEDDING_MODEL`.
 
 **`python` opens the Microsoft Store**
 

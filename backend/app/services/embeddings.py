@@ -4,7 +4,9 @@ import math
 import re
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import quote
 
+import requests
 from langchain_core.embeddings import Embeddings
 
 from ..config import Settings, get_settings
@@ -50,13 +52,84 @@ class HashEmbeddings(Embeddings):
         return self._embed(text)
 
 
-def _cached_snapshot(model_name: str) -> bool:
-    """True when the embedding model is already in the Hugging Face cache.
+class GeminiEmbeddings(Embeddings):
+    """Fast hosted embeddings via the free Gemini API (no local torch model)."""
 
-    Loading a cached model without ``local_files_only`` still asks the Hub for
-    metadata. On a slow or offline network that check can take minutes, so skip
-    it whenever a snapshot is available and fall back to downloading otherwise.
-    """
+    def __init__(self, settings: Settings) -> None:
+        self.api_key = settings.llm_api_key.strip()
+        if not self.api_key:
+            raise RuntimeError(
+                "Gemini embeddings need LLM_API_KEY. Set it in backend/.env or Render env, "
+                "or set AGENT_RAG_EMBEDDING_BACKEND=hash for offline mode."
+            )
+        self.base_url = settings.embedding_api_base.rstrip("/")
+        self.model = settings.embedding_model.strip().removeprefix("models/") or "gemini-embedding-001"
+        self.dimensions = max(1, int(settings.embedding_dimensions))
+        self.batch_size = settings.embedding_batch_size_value
+        self._session = requests.Session()
+
+    def _url(self, action: str) -> str:
+        return (
+            f"{self.base_url}/models/{quote(self.model, safe='-_.')}:{action}"
+            f"?key={quote(self.api_key, safe='')}"
+        )
+
+    def _item(self, text: str, task_type: str | None) -> dict:
+        item: dict = {
+            "model": f"models/{self.model}",
+            "content": {"parts": [{"text": text}]},
+            "outputDimensionality": self.dimensions,
+        }
+        # Gemini Embedding 2 replaced taskType with prompt instructions.
+        if task_type and "-embedding-2" not in self.model:
+            item["taskType"] = task_type
+        return item
+
+    def _batch(self, texts: list[str], task_type: str | None) -> list[list[float]]:
+        if not texts:
+            return []
+        payload = {"requests": [self._item(text, task_type) for text in texts]}
+        try:
+            response = self._session.post(
+                self._url("batchEmbedContents"),
+                json=payload,
+                timeout=(5, 45),
+            )
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Gemini embedding request failed: {exc}") from exc
+
+        if not response.ok:
+            detail = response.text[:300].replace("\n", " ")
+            raise RuntimeError(
+                f"Gemini embedding API returned {response.status_code}: {detail}"
+            )
+
+        try:
+            data = response.json()
+            values = [item["values"] for item in data["embeddings"]]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError("Gemini embedding API returned an unexpected response.") from exc
+
+        if len(values) != len(texts):
+            raise RuntimeError(
+                f"Gemini embedding API returned {len(values)} vectors for {len(texts)} texts."
+            )
+        return [_normalise([float(value) for value in vector]) for vector in values]
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), self.batch_size):
+            vectors.extend(
+                self._batch(texts[start : start + self.batch_size], "RETRIEVAL_DOCUMENT")
+            )
+        return vectors
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._batch([text], "RETRIEVAL_QUERY")[0]
+
+
+def _cached_snapshot(model_name: str) -> bool:
+    """True when a sentence-transformers model is already in the HF cache."""
     try:
         from huggingface_hub.constants import HF_HUB_CACHE
 
@@ -69,7 +142,7 @@ def _cached_snapshot(model_name: str) -> bool:
 
 
 class EmbeddingService:
-    """SentenceTransformer embeddings in production, hashed embeddings in tests."""
+    """Gemini embeddings by default; hash/local options remain available."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -77,22 +150,31 @@ class EmbeddingService:
 
     @property
     def model_id(self) -> str:
-        if self.settings.embedding_backend == "hash":
+        backend = self.settings.embedding_backend
+        if backend == "hash":
             return f"local:hash-{LOCAL_DIM}"
+        if backend == "gemini":
+            model = self.settings.embedding_model.strip().removeprefix("models/")
+            return f"gemini:{model}:{int(self.settings.embedding_dimensions)}d"
         return f"sentence-transformers:{self.settings.embedding_model.split('/')[-1]}"
 
     def _load(self) -> Embeddings:
         if self._model is not None:
             return self._model
-        if self.settings.embedding_backend == "hash":
+        backend = self.settings.embedding_backend
+        if backend == "hash":
             self._model = HashEmbeddings()
+            return self._model
+        if backend == "gemini":
+            self._model = GeminiEmbeddings(self.settings)
             return self._model
 
         try:
             from langchain_huggingface import HuggingFaceEmbeddings
         except ImportError as exc:  # pragma: no cover - installation guard
             raise RuntimeError(
-                "sentence-transformers is not installed. Run: pip install -r backend/requirements.txt"
+                "sentence-transformers is not installed. Use AGENT_RAG_EMBEDDING_BACKEND=gemini "
+                "or install the optional local embedding dependencies."
             ) from exc
 
         model_kwargs: dict[str, object] = {"device": "cpu"}
