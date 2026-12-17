@@ -148,6 +148,9 @@ def create_app() -> FastAPI:
         response = await call_next(request)
         for key, value in SECURITY_HEADERS.items():
             response.headers.setdefault(key, value)
+        if path.startswith("/api/auth/") or path == "/api/auth/csrf":
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
         if new_csrf_cookie is not None:
             response.set_cookie(
                 auth_service.CSRF_COOKIE,
