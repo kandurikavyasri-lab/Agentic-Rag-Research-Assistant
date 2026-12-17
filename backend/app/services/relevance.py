@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable, Generic, TypeVar
 
 from .bm25 import is_stopword
@@ -23,6 +24,7 @@ GENERIC_QUERY_WORDS = set(
 PROXIMITY_WINDOW = 6
 
 
+@lru_cache(maxsize=20000)
 def match_tokens(text: str) -> list[str]:
     # Treat thousands separators as part of one number: "42,000" -> "42000".
     normalised = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text.lower())
@@ -41,6 +43,7 @@ def question_terms(question: str) -> list[str]:
     return terms
 
 
+@lru_cache(maxsize=50000)
 def term_matches(query_term: str, text_term: str) -> bool:
     if query_term == text_term:
         return True
@@ -59,6 +62,7 @@ def contains_term(tokens: list[str], term: str) -> bool:
     return any(term_matches(term, token) for token in tokens)
 
 
+@lru_cache(maxsize=2000)
 def document_name_tokens(name: str) -> list[str]:
     stripped = re.sub(r"\.(pdf|txt|md|markdown)$", "", name, flags=re.I)
     return match_tokens(re.sub(r"[_-]+", " ", stripped))

@@ -157,6 +157,18 @@ export default function Page() {
         if (data.selectedModel && !localStorage.getItem('agent-rag-model')) {
           setSelectedModel(data.selectedModel)
         }
+      } else {
+        // The status endpoint requires a session; fall back to the public
+        // health endpoint so the Live/Demo badge still updates.
+        try {
+          const healthResponse = await apiFetch('/api/health', { cache: 'no-store' })
+          if (healthResponse.ok) {
+            const health = (await healthResponse.json()) as { mode?: Mode }
+            if (health.mode === 'llm' || health.mode === 'demo') setMode(health.mode)
+          }
+        } catch {
+          // Ignore; the badge defaults to demo.
+        }
       }
       if (modelsResponse.ok) {
         const data = (await modelsResponse.json()) as { models?: ModelOption[]; defaultModel?: string }
@@ -488,7 +500,7 @@ export default function Page() {
 
       setInput('')
       setBusy(true)
-      setStatus('Waking the agent')
+      setStatus(t('thinking'))
       setMessages((previous) => [
         ...previous,
         { id: userId, role: 'user', content: question },
@@ -618,7 +630,7 @@ export default function Page() {
         requestAnimationFrame(() => textareaRef.current?.focus())
       }
     },
-    [activeChatId, busy, language, messages, notify, refreshChats, selectedModel],
+    [activeChatId, busy, language, messages, notify, refreshChats, selectedModel, t],
   )
 
   const submitQuestion = useCallback(() => {

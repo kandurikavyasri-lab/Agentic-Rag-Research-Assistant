@@ -59,7 +59,8 @@ class VectorStore:
     def count(self, user_id: str | None = None) -> int:
         if user_id is None:
             return int(self._collection.count())
-        result = self._collection.get(where={"user_id": user_id}, include=["metadatas"])
+        # Only ids are needed to count; skipping "metadatas" keeps this cheap.
+        result = self._collection.get(where={"user_id": user_id}, include=[])
         return len(result.get("ids") or [])
 
     def reset(self) -> None:
@@ -99,7 +100,7 @@ class VectorStore:
 
     def delete_document(self, doc_id: str) -> None:
         with self._lock:
-            result = self._collection.get(where={"doc_id": doc_id}, include=["metadatas"])
+            result = self._collection.get(where={"doc_id": doc_id}, include=[])
             ids = [str(chunk_id) for chunk_id in (result.get("ids") or [])]
             if not ids:
                 return
@@ -107,7 +108,7 @@ class VectorStore:
             for start in range(0, len(ids), 500):
                 self._collection.delete(ids=ids[start : start + 500])
 
-            remaining = self._collection.get(where={"doc_id": doc_id}, include=["metadatas"])
+            remaining = self._collection.get(where={"doc_id": doc_id}, include=[])
             if remaining.get("ids"):
                 raise RuntimeError(f"Could not remove every indexed chunk for document {doc_id}.")
 

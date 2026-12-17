@@ -561,7 +561,6 @@ async def run_agent(
     user_id: str = sql_db.LEGACY_USER_ID,
 ) -> AsyncIterator[dict[str, Any]]:
     settings = settings or get_settings()
-    vectors = vectors or get_vector_store(settings)
     llm = llm or LLMService(settings)
     history = history or []
 
@@ -572,6 +571,24 @@ async def run_agent(
     answer_language = resolve_answer_language(language, query)
     retrieval_query = query
 
+    # Greetings and capability questions need no model or document access.
+    # Keep them instant in live mode as well as demo mode.
+    if answer_language == DEFAULT_LANGUAGE:
+        direct = demo_direct_reply(query)
+        if direct:
+            yield _event("trace", step="Answer", detail="Quick reply — no model call needed")
+            yield _event("status", text="Replying")
+            async for token in _stream_text(direct):
+                yield token
+            yield _event(
+                "done",
+                mode="llm" if llm.enabled else "demo",
+                rounds=0,
+                sources=[],
+                language=answer_language,
+            )
+            return
+
     # Retrieval is scoped to this account: another user's vectors are never
     # candidates, not merely hidden after ranking. If there is no usable index,
     # fall back to a normal chat answer instead of blocking the conversation.
@@ -580,6 +597,9 @@ async def run_agent(
     )
     all_chunks: list[StoredChunk] = []
     if known_docs:
+        # Only open the vector store when there is something to search. General
+        # chat exits above without paying the Chroma startup cost.
+        vectors = vectors or get_vector_store(settings)
         all_chunks = await run_in_threadpool(vectors.all_chunks, user_id)
         # Never answer from vectors whose document metadata is gone (e.g. an
         # interrupted upload or a delete that could not finish).

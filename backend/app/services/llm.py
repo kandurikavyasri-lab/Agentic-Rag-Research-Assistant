@@ -1,12 +1,43 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from functools import lru_cache
+from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from ..config import Settings, get_settings
 
 ChatMsg = dict[str, str]
+
+
+@lru_cache(maxsize=32)
+def _cached_chat_model(
+    provider: str,
+    model: str,
+    api_key: str,
+    base_url: str,
+    temperature: float,
+    streaming: bool,
+    max_tokens: int | None,
+    headers: tuple[tuple[str, str], ...] | None,
+) -> Any:
+    """Reuse one client per configuration instead of rebuilding it per call."""
+    from langchain_openai import ChatOpenAI
+
+    return ChatOpenAI(
+        model=model,
+        api_key=api_key,
+        base_url=base_url,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        streaming=streaming,
+        # Fail fast on a slow/queued provider instead of holding the UI for
+        # two minutes. Free-tier retries only make the wait longer.
+        timeout=30,
+        max_retries=0,
+        default_headers=dict(headers) if headers else None,
+    )
 
 
 def _messages(messages: list[ChatMsg]):
@@ -57,35 +88,35 @@ class LLMService:
             return "ollama"
         return key
 
-    def _build(self, streaming: bool = False):
+    def _build(
+        self,
+        streaming: bool = False,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> Any:
         if not self.enabled:
             raise RuntimeError("No language model configured.")
-        from langchain_openai import ChatOpenAI
 
-        headers = None
+        headers: tuple[tuple[str, str], ...] | None = None
         if self.provider == "openrouter":
-            headers = {
-                "HTTP-Referer": "http://localhost:5173",
-                "X-Title": "Agent RAG",
-            }
+            headers = (
+                ("HTTP-Referer", "http://localhost:5173"),
+                ("X-Title", "Agent RAG"),
+            )
 
-        return ChatOpenAI(
-            model=self.model_name,
-            api_key=self._api_key(),
-            base_url=self._base_url(),
-            temperature=self.settings.llm_temperature,
-            streaming=streaming,
-            timeout=120,
-            max_retries=1,
-            default_headers=headers,
+        return _cached_chat_model(
+            self.provider,
+            self.model_name,
+            self._api_key(),
+            self._base_url(),
+            self.settings.llm_temperature if temperature is None else temperature,
+            streaming,
+            max_tokens,
+            headers,
         )
 
     async def chat_text(self, messages: list[ChatMsg], temperature: float | None = None, max_tokens: int | None = None) -> str:
-        model = self._build()
-        if temperature is not None:
-            model.temperature = temperature
-        if max_tokens is not None:
-            model.max_tokens = max_tokens
+        model = self._build(temperature=temperature, max_tokens=max_tokens)
         response = await model.ainvoke(_messages(messages))
         content = response.content
         if isinstance(content, list):
@@ -98,11 +129,7 @@ class LLMService:
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> AsyncIterator[str]:
-        model = self._build(streaming=True)
-        if temperature is not None:
-            model.temperature = temperature
-        if max_tokens is not None:
-            model.max_tokens = max_tokens
+        model = self._build(streaming=True, temperature=temperature, max_tokens=max_tokens)
         async for chunk in model.astream(_messages(messages)):
             content = chunk.content
             if isinstance(content, list):
