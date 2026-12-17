@@ -60,16 +60,20 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("MAX_FILES_PER_UPLOAD", "AGENT_RAG_MAX_FILES_PER_UPLOAD"),
     )
 
+    llm_provider: str = Field(
+        default="openrouter",
+        validation_alias=AliasChoices("LLM_PROVIDER", "AGENT_RAG_LLM_PROVIDER"),
+    )
     llm_api_key: str = Field(
         default="",
         validation_alias=AliasChoices("LLM_API_KEY", "OPENAI_API_KEY"),
     )
     llm_base_url: str = Field(
-        default="https://api.openai.com/v1",
+        default="https://openrouter.ai/api/v1",
         validation_alias=AliasChoices("LLM_BASE_URL", "OPENAI_BASE_URL"),
     )
     llm_model: str = Field(
-        default="gpt-4o-mini",
+        default="meta-llama/llama-3.1-8b-instruct:free",
         validation_alias=AliasChoices("LLM_MODEL", "CHAT_MODEL"),
     )
     llm_temperature: float = Field(
@@ -81,6 +85,45 @@ class Settings(BaseSettings):
         default="http://localhost:5173,http://127.0.0.1:5173",
         validation_alias=AliasChoices("CORS_ORIGINS", "AGENT_RAG_CORS_ORIGINS"),
     )
+
+    mysql_host: str = Field(default="127.0.0.1", validation_alias="MYSQL_HOST")
+    mysql_port: int = Field(default=3306, validation_alias="MYSQL_PORT")
+    mysql_user: str = Field(default="root", validation_alias="MYSQL_USER")
+    mysql_password: str = Field(default="root", validation_alias="MYSQL_PASSWORD")
+    mysql_database: str = Field(default="agent_rag", validation_alias="MYSQL_DATABASE")
+
+    # ---- Authentication / session security ---------------------------------
+    # In production set AUTH_SECRET to a long random value (openssl rand -hex 32),
+    # COOKIE_SECURE=true and PUBLIC_BASE_URL/API_BASE_URL to the real HTTPS URLs.
+    auth_secret: str = Field(
+        default="dev-only-change-me-agent-rag-secret",
+        validation_alias=AliasChoices("AUTH_SECRET", "AGENT_RAG_AUTH_SECRET"),
+    )
+    public_base_url: str = Field(default="http://localhost:5173", validation_alias="PUBLIC_BASE_URL")
+    api_base_url: str = Field(default="http://127.0.0.1:8000", validation_alias="API_BASE_URL")
+    cookie_secure: bool = Field(default=False, validation_alias="COOKIE_SECURE")
+    cookie_domain: str = Field(default="", validation_alias="COOKIE_DOMAIN")
+    session_ttl_hours: int = Field(default=24 * 7, validation_alias="SESSION_TTL_HOURS")
+    session_idle_timeout_minutes: int = Field(default=120, validation_alias="SESSION_IDLE_MINUTES")
+    require_email_verification: bool = Field(
+        default=False, validation_alias="REQUIRE_EMAIL_VERIFICATION"
+    )
+    verification_ttl_hours: int = Field(default=24, validation_alias="VERIFICATION_TTL_HOURS")
+    reset_ttl_minutes: int = Field(default=30, validation_alias="RESET_TTL_MINUTES")
+    auth_rate_limit: int = Field(default=12, validation_alias="AUTH_RATE_LIMIT")
+    auth_rate_window_seconds: int = Field(default=300, validation_alias="AUTH_RATE_WINDOW_SECONDS")
+    api_rate_limit: int = Field(default=300, validation_alias="API_RATE_LIMIT")
+    api_rate_window_seconds: int = Field(default=60, validation_alias="API_RATE_WINDOW_SECONDS")
+    google_client_id: str = Field(default="", validation_alias="GOOGLE_CLIENT_ID")
+    google_client_secret: str = Field(default="", validation_alias="GOOGLE_CLIENT_SECRET")
+    smtp_host: str = Field(default="", validation_alias="SMTP_HOST")
+    smtp_port: int = Field(default=587, validation_alias="SMTP_PORT")
+    smtp_user: str = Field(default="", validation_alias="SMTP_USER")
+    smtp_password: str = Field(default="", validation_alias="SMTP_PASSWORD")
+    smtp_from: str = Field(default="", validation_alias="SMTP_FROM")
+    smtp_use_tls: bool = Field(default=True, validation_alias="SMTP_USE_TLS")
+    # Never enable in production: echoes verification/reset tokens in API replies.
+    dev_echo_auth_tokens: bool = Field(default=False, validation_alias="DEV_ECHO_AUTH_TOKENS")
 
     @property
     def max_file_bytes(self) -> int:
@@ -113,11 +156,22 @@ class Settings(BaseSettings):
 
     @property
     def llm_enabled(self) -> bool:
+        # Ollama local can run without an API key.
+        if self.llm_provider.strip().lower() == "ollama":
+            return bool(self.llm_base_url.strip() and self.llm_model.strip())
         return bool(self.llm_api_key.strip())
 
     @property
     def allowed_origins(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def google_enabled(self) -> bool:
+        return bool(self.google_client_id.strip() and self.google_client_secret.strip())
+
+    @property
+    def smtp_enabled(self) -> bool:
+        return bool(self.smtp_host.strip() and self.smtp_from.strip())
 
     def resolved_data_dir(self) -> Path:
         path = Path(self.data_dir)

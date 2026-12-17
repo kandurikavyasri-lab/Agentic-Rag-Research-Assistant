@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from ..config import Settings, get_settings
 from ..models import Doc
+from . import db as sql_db
 from .chunking import chunk_pages
 from .documents import DocumentStore, StoredChunk
 from .pdf import is_supported, parse_upload, safe_filename, scanned_pdf_message
@@ -39,6 +40,7 @@ def ingest_file(
     settings: Settings | None = None,
     store: DocumentStore | None = None,
     vectors: VectorStore | None = None,
+    user_id: str = sql_db.LEGACY_USER_ID,
 ) -> IngestResult:
     settings = settings or get_settings()
     store = store or DocumentStore(settings)
@@ -100,16 +102,17 @@ def ingest_file(
             page=raw.page,
             index=raw.index,
             text=raw.text,
+            user_id=user_id,
         )
         for index, raw in enumerate(raw_chunks)
     ]
 
-    store.store_file(stored_name, data)
+    store.store_file(stored_name, data, user_id)
     try:
         vectors.replace_document(doc_id, chunks)
-        store.upsert(doc)
+        store.upsert(doc, user_id)
     except Exception:
-        store.delete_file(stored_name)
+        store.delete_file(stored_name, user_id)
         try:
             vectors.delete_document(doc_id)
         except Exception:
@@ -119,15 +122,19 @@ def ingest_file(
     return IngestResult(doc, warning=warning)
 
 
-def delete_document(doc_id: str, settings: Settings | None = None) -> tuple[Doc, int] | None:
+def delete_document(
+    doc_id: str,
+    settings: Settings | None = None,
+    user_id: str = sql_db.LEGACY_USER_ID,
+) -> tuple[Doc, int] | None:
     settings = settings or get_settings()
     store = DocumentStore(settings)
     vectors = get_vector_store(settings)
-    doc = store.get(doc_id)
+    doc = store.get(doc_id, user_id)
     if doc is None:
         return None
-    chunks = vectors.chunks_for_document(doc_id)
+    chunks = vectors.chunks_for_document(doc_id, user_id)
     vectors.delete_document(doc_id)
-    store.delete(doc_id)
-    store.delete_file(doc.file)
+    store.delete(doc_id, user_id)
+    store.delete_file(doc.file, user_id)
     return doc, len(chunks)

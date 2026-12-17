@@ -12,10 +12,11 @@ export const INSUFFICIENT_EVIDENCE =
  * stops "according to the document" or "please explain" from earning credit.
  */
 const GENERIC_QUERY_WORDS = new Set(
-  `document documents doc docs uploaded upload library file files paper papers article articles author authors
+  `document documents doc docs pdf uploaded upload library file files paper papers article articles author authors
    according please explain describe summarize summarise tell give show find mention mentions mentioned discuss
    discusses discussed discussion information info details detail thing things something anything say says said
-   report reports reported reporting overview each`
+   report reports reported reporting overview each about key main point points topic topics content contents
+   inside brief briefly overall general generally me my our us we`
     .split(/\s+/)
     .filter(Boolean),
 )
@@ -80,7 +81,11 @@ export function termMatches(queryTerm: string, textTerm: string): boolean {
 
   const [short, long] =
     queryTerm.length <= textTerm.length ? [queryTerm, textTerm] : [textTerm, queryTerm]
-  return short.length >= 5 && long.startsWith(short) && long.length - short.length <= 3
+  if (short.length < 5) return false
+  if (long.startsWith(short) && long.length - short.length <= 4) return true
+  // Handle common inflections like operate/operators, require/required.
+  const stem = short.endsWith('e') ? short.slice(0, -1) : short
+  return stem.length >= 5 && long.startsWith(stem) && long.length - stem.length <= 4
 }
 
 export function containsTerm(tokens: string[], term: string): boolean {
@@ -224,6 +229,7 @@ export function assessRetrieval<T extends { text: string; docName: string }>(
   threshold: number,
 ): {
   candidates: number
+  assessed: Candidate<T>[]
   relevant: Candidate<T>[]
   best: Candidate<T> | null
   model: RelevanceModel
@@ -241,6 +247,7 @@ export function assessRetrieval<T extends { text: string; docName: string }>(
 
   return {
     candidates: assessed.length,
+    assessed,
     relevant: assessed.filter((candidate) => candidate.evidence.relevant),
     best,
     model,

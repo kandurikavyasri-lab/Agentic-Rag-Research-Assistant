@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { apiFetch } from '@/lib/auth'
 import { useI18n } from '@/lib/i18n'
 import type { Source } from '@/lib/types'
 
@@ -24,7 +25,7 @@ export default function Viewer({ source, onClose }: Props) {
 
     void (async () => {
       try {
-        const response = await fetch(`/api/documents/${source.docId}/file`, {
+        const response = await apiFetch(`/api/documents/${source.docId}/file`, {
           cache: 'no-store',
           signal: controller.signal,
         })

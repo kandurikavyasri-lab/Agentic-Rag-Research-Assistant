@@ -1,0 +1,17 @@
+﻿{
+  "name": "Agent RAG - AI Research Assistant",
+  "short_name": "Agent RAG",
+  "description": "Upload research papers and ask questions with page-level citations.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#07080a",
+  "theme_color": "#07080a",
+  "icons": [
+    {
+      "src": "/logo.jpeg",
+      "sizes": "any",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ]
+}

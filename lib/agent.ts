@@ -3,6 +3,7 @@ import { config, hasLLM } from './config'
 import { embedModelId, embedTexts } from './embed'
 import { chatText, streamChat, type ChatMsg } from './llm'
 import { assessRetrieval, containsTerm, INSUFFICIENT_EVIDENCE, matchTokens, questionTerms } from './relevance'
+import { demoDirectReply } from './conversational'
 import { rankChunks, type Hit } from './retrieve'
 import { read, write } from './store'
 import type { AgentEvent, Source } from './types'
@@ -26,6 +27,23 @@ Rules:
 class AgentError extends Error {}
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function isOverviewQuestion(query: string, terms: string[]): boolean {
+  const q = query.toLowerCase()
+  if (
+    /\b(summar\w*|overview|high[- ]level|key points|main points|main findings|main takeaways?|key takeaways?|what(?:'s| is) (?:this|it)(?: about)?|tell me about|describe (?:this|it)|explain (?:this|it))\b/.test(
+      q,
+    )
+  ) {
+    return true
+  }
+  if (terms.length === 0) {
+    // Only treat empty-term prompts as overview when they are Latin-script.
+    // Non-Latin questions may yield no ASCII tokens but still be specific.
+    return /[a-z]{2,}/i.test(q)
+  }
+  return false
+}
 
 function parseJson<T>(raw: string): T | null {
   if (!raw) return null
@@ -154,26 +172,6 @@ or
     emit({ type: 'trace', step: 'Plan', detail: 'Falling back to the raw question as the search query' })
     return { queries: [question] }
   }
-}
-
-/**
- * A tiny deterministic gate for demo mode. Only clearly conversational inputs
- * bypass retrieval; anything that could be a real research question is searched.
- */
-function demoDirectReply(question: string): string | undefined {
-  const flat = question.toLowerCase().replace(/[^a-z0-9\s?]/g, '').replace(/\s+/g, ' ').trim()
-  if (flat.length > 90) return undefined
-
-  if (/^(hi|hello|hey|good (morning|afternoon|evening)|greetings)( there)?$/.test(flat)) {
-    return 'Hello. I am Agent RAG. Upload PDFs, TXT or Markdown files, then ask a question and I will answer from the indexed evidence with page-level citations.'
-  }
-  if (/^(thanks|thank you|many thanks|cheers)( so much)?$/.test(flat)) {
-    return 'You are welcome. Ask another question whenever you want to dig further into the library.'
-  }
-  if (/^(what can you do|how does this work|what is this|who are you)\??$/.test(flat)) {
-    return 'I am a multi-document research assistant. I plan a search, retrieve passages from every indexed document, check whether the evidence is sufficient, and answer with citations that open at the cited page. Upload documents in the library panel to begin.'
-  }
-  return undefined
 }
 
 async function critique(
@@ -348,13 +346,20 @@ function demoAnswer(question: string, sources: Source[]): { text: string; used: 
   const best = Math.max(0, ...scored.map((item) => item.relevance))
   const floor = best > 0 ? Math.max(1, Math.ceil(best / 2)) : 0
 
-  const excerpts = scored
+  let excerpts = scored
     .filter((item) => item.snippet.length > 40 && item.relevance >= floor && item.relevance > 0)
     .sort((a, b) => b.relevance - a.relevance || b.source.score - a.source.score)
     .slice(0, 5)
 
-  // Never fall back to quoting a passage that matched nothing: an empty
-  // evidence set must produce the insufficient-evidence message instead.
+  // If term matching found nothing, fall back to the sources the agent
+  // already selected (they passed evidence checks / overview fallback).
+  if (!excerpts.length) {
+    excerpts = scored
+      .filter((item) => item.snippet.length > 40)
+      .sort((a, b) => b.relevance - a.relevance || b.source.score - a.source.score)
+      .slice(0, 3)
+  }
+
   if (!excerpts.length) return { text: INSUFFICIENT_EVIDENCE, used: [] }
 
   const picked = excerpts
@@ -394,9 +399,6 @@ export async function runAgent(
   if (!query) throw new AgentError('Please enter a question.')
 
   const initial = await read()
-  if (!initial.chunks.length) {
-    throw new AgentError('No documents are indexed yet. Upload a PDF, TXT or Markdown file first.')
-  }
 
   await ensureEmbeddings(emit)
 
@@ -409,6 +411,10 @@ export async function runAgent(
     await streamText(plan.direct, emit)
     emit({ type: 'done', mode: hasLLM() ? 'llm' : 'demo', rounds: 0, sources: [] })
     return
+  }
+
+  if (!initial.chunks.length) {
+    throw new AgentError('No documents are indexed yet. Upload a PDF, TXT or Markdown file first.')
   }
 
   let queries = plan.queries
@@ -487,7 +493,29 @@ export async function runAgent(
     )
     .map((candidate) => candidate.item.hit)
 
-  const sources = selectSources(relevantHits)
+  let sources = selectSources(relevantHits)
+  let relaxedEvidence = false
+
+  if (!sources.length && ranked.length) {
+    const terms = questionTerms(query)
+    const overview = isOverviewQuestion(query, terms)
+
+    // Overview questions ("summarize this", "what is this about?") have no
+    // concrete topic terms to match. Fall back to the top retrieval-ranked
+    // passages so the user gets a grounded answer instead of a dead end.
+    if (overview) {
+      sources = selectSources(ranked)
+      relaxedEvidence = sources.length > 0
+      if (relaxedEvidence) {
+        emit({
+          type: 'trace',
+          step: 'Evidence check',
+          detail: 'Overview question — using top retrieved passages.',
+        })
+      }
+    }
+  }
+
   if (!sources.length) {
     emit({
       type: 'trace',

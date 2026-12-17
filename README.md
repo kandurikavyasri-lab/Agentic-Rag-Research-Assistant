@@ -14,7 +14,7 @@ The current application is:
 - **Vector store:** ChromaDB
 - **Answer generation:** configurable OpenAI-compatible LLM through LangChain; a deterministic
   demo mode works without any API key
-- **Chat history:** SQLite
+- **Chat history and document metadata:** MySQL (`agent_rag` database)
 - **Retrieval:** hybrid Chroma dense search + BM25, followed by a deterministic relevance gate
 
 The original Next.js implementation is still in the repository and remains runnable. It is kept
@@ -38,6 +38,7 @@ as a reference until you decide to remove it. Its historical README is preserved
 │  │  │  ├─ documents.py          upload, detail, file and delete endpoints
 │  │  │  └─ status.py             workspace statistics
 │  │  └─ services/
+│  │     ├─ db.py                 MySQL connection pool and schema bootstrap
 │  │     ├─ pdf.py                PyMuPDF extraction and validation
 │  │     ├─ chunking.py           page-preserving overlapping chunker
 │  │     ├─ embeddings.py         sentence-transformers / hash embeddings
@@ -49,12 +50,12 @@ as a reference until you decide to remove it. Its historical README is preserved
 │  │     ├─ llm.py                LangChain OpenAI-compatible chat model
 │  │     ├─ ingest.py             upload → extract → chunk → embed → index
 │  │     ├─ documents.py          document metadata and original files
-│  │     └─ chat_db.py            SQLite chat history
+│  │     └─ chat_db.py            MySQL chat history
 │  ├─ scripts/
 │  │  ├─ migrate_legacy_data.py   copy and re-index the Next.js demo data
 │  │  └─ make_sample_pdf.py       create a PDF for manual smoke tests
 │  ├─ tests/                      pytest suite
-│  ├─ data/                       documents, Chroma index and chat SQLite database
+│  ├─ data/                       original files and Chroma index (metadata lives in MySQL)
 │  ├─ requirements.txt
 │  ├─ pytest.ini
 │  └─ .env.example
@@ -81,6 +82,7 @@ as a reference until you decide to remove it. Its historical README is preserved
 
 - **Python 3.13** (3.12 also works)
 - **Node.js 20.19+ or 22.12+** (Node 26 is used here)
+- **MySQL 8.0** running at `127.0.0.1:3306` with a user that can create/use the `agent_rag` database
 - On Windows, the **Microsoft Visual C++ 2015–2022 x64 Redistributable** is required by PyMuPDF:
 
   ```powershell
@@ -123,15 +125,15 @@ npm install
 ### 3. Import the existing demo data (optional)
 
 The original `.data` directory is left untouched. To copy its documents and chat history into the
-FastAPI backend and rebuild the Chroma index with PyMuPDF:
+FastAPI backend (chat history is imported into MySQL) and rebuild the Chroma index with PyMuPDF:
 
 ```powershell
 cd ..\backend
 .\.venv\Scripts\python.exe scripts\migrate_legacy_data.py
 ```
 
-Use `--force` to replace an existing backend database and re-index the documents. The script keeps
-the original document IDs and copies the SQLite chat history, including the conversation
+Use `--force` to replace existing MySQL chat history and re-index the documents. The script keeps
+the original document IDs and imports the legacy SQLite chat history, including the conversation
 `Explain python variables with examples`.
 
 ---
@@ -180,11 +182,13 @@ dashboard route is `/dashboard`). Keep the `/api` proxy pointing at FastAPI.
 ## Configuration
 
 Settings are read from `backend/.env` and from the existing project `.env.local`. Never commit real
-keys. Start from [`backend/.env.example`](backend/.env.example).
+keys. Start from [`backend/.env.example`](backend/.env.example). The MySQL connection defaults to
+`root/root` at `127.0.0.1:3306` with database `agent_rag`; override it with `MYSQL_HOST`,
+`MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` and `MYSQL_DATABASE`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AGENT_RAG_DATA_DIR` | `backend/data` | Documents, Chroma index, SQLite chat DB |
+| `AGENT_RAG_DATA_DIR` | `backend/data` | Original files and Chroma index (metadata/chat in MySQL) |
 | `AGENT_RAG_EMBEDDING_BACKEND` | `sentence-transformers` | `sentence-transformers` or `hash` |
 | `AGENT_RAG_EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Hugging Face embedding model |
 | `AGENT_RAG_CHROMA_COLLECTION` | `agent-rag` | Chroma collection name |
@@ -195,28 +199,48 @@ keys. Start from [`backend/.env.example`](backend/.env.example).
 | `MAX_ROUNDS` | `2` | Live-mode retrieval/critique rounds |
 | `MAX_FILE_MB` | `32` | Per-file upload limit |
 | `MAX_FILES_PER_UPLOAD` | `20` | Files per upload request |
-| `LLM_API_KEY` / `OPENAI_API_KEY` | empty | Enables live LLM answers |
-| `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
-| `LLM_MODEL` | `gpt-4o-mini` | Chat model |
+| `LLM_PROVIDER` | `openrouter` | `openrouter`, `groq`, or `ollama` (local/free) |
+| `LLM_API_KEY` / `OPENAI_API_KEY` | empty | Provider key (leave empty for demo mode; Ollama can use `ollama`) |
+| `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint |
+| `LLM_MODEL` | `meta-llama/llama-3.1-8b-instruct:free` | Default selected free model |
 | `LLM_TEMPERATURE` | `0.2` | Generation temperature |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Direct browser origins |
+| `MYSQL_HOST` / `MYSQL_PORT` | `127.0.0.1` / `3306` | MySQL server |
+| `MYSQL_USER` / `MYSQL_PASSWORD` | `root` / `root` | MySQL credentials |
+| `MYSQL_DATABASE` | `agent_rag` | MySQL database for chat + document metadata |
 
 ### Demo mode vs live mode
 
-- **Demo mode** (no API key): the real PDF ingestion, chunking, embeddings, Chroma retrieval,
+- **Demo mode** (no API key / no local Ollama configured): the real PDF ingestion, chunking, embeddings, Chroma retrieval,
   BM25 ranking, relevance gate and page citations all run. Answers quote the strongest evidence
   verbatim instead of synthesising prose.
-- **Live mode** (API key present): the agent plans multiple searches, audits the evidence, and
+- **Live mode** (free model provider configured): the agent plans multiple searches, audits the evidence, and
   streams an LLM-written answer. Citations are checked against the retrieved source list before
   they reach the UI.
 
-To enable live mode, edit `backend/.env`:
+To enable live mode, edit `backend/.env` with a **free** option:
 
 ```dotenv
-LLM_API_KEY=sk-...
-LLM_BASE_URL=https://api.openai.com/v1
-LLM_MODEL=gpt-4o-mini
+# OpenRouter (free models, needs a free key from https://openrouter.ai/keys)
+LLM_PROVIDER=openrouter
+LLM_API_KEY=your_openrouter_key
+LLM_BASE_URL=https://openrouter.ai/api/v1
+LLM_MODEL=meta-llama/llama-3.1-8b-instruct:free
+
+# Groq (free tier, needs a free key)
+# LLM_PROVIDER=groq
+# LLM_API_KEY=your_groq_key
+# LLM_BASE_URL=https://api.groq.com/openai/v1
+# LLM_MODEL=llama-3.1-8b-instant
+
+# Ollama (fully free/local, no API key)
+# LLM_PROVIDER=ollama
+# LLM_API_KEY=ollama
+# LLM_BASE_URL=http://localhost:11434/v1
+# LLM_MODEL=llama3.1
 ```
+
+The workspace UI has a **model selector** (free models only). The backend also exposes `GET /api/models` and validates the selected model before chat.
 
 ---
 
@@ -274,6 +298,9 @@ cd backend
 .\.venv\Scripts\python.exe -m pytest
 ```
 
+Backend tests use MySQL database `agent_rag_test` by default and clear its tables between tests.
+Set `AGENT_RAG_TEST_MYSQL_DATABASE` before running pytest if you need a different test database.
+
 Covered by 18 tests:
 
 - PyMuPDF page extraction and page ordering
@@ -283,7 +310,7 @@ Covered by 18 tests:
 - hybrid ranking and relevance gating
 - exact insufficient-evidence message with zero sources
 - page-level citations in the SSE answer
-- chat persistence, rename, delete and legacy SQLite compatibility
+- MySQL chat persistence, rename, delete and legacy SQLite data import compatibility
 
 ### Frontend
 
@@ -319,8 +346,8 @@ The FastAPI backend and Vite frontend were run together and exercised through th
 
 ## Data and privacy
 
-- Documents, the Chroma index and chat history live under `backend/data/`; the original `.data/`
-  remains untouched.
+- Original uploaded files and the Chroma index live under `backend/data/`; document metadata and
+  chat history live in MySQL; the original `.data/` remains untouched.
 - The embedding model runs locally on CPU.
 - In demo mode nothing leaves the machine.
 - In live mode only the retrieved passages needed to answer the question are sent to the configured

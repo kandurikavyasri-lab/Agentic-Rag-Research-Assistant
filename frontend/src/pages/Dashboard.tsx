@@ -1,4 +1,5 @@
 import Link from '@/components/Link'
+import { apiFetch, useAuth } from '@/lib/auth'
 import { useEffect, useState } from 'react'
 import { formatBytes, formatDate, relativeTime } from '@/lib/format'
 import type { ChatSession, Doc, Mode } from '@/lib/types'
@@ -25,6 +26,7 @@ const WORKFLOW = [
 ]
 
 export default function DashboardPage() {
+  const { user, signOut } = useAuth()
   const [docs, setDocs] = useState<Doc[]>([])
   const [chats, setChats] = useState<ChatSession[]>([])
   const [status, setStatus] = useState<Status | null>(null)
@@ -37,9 +39,9 @@ export default function DashboardPage() {
     void (async () => {
       try {
         const [statusResponse, docsResponse, chatsResponse] = await Promise.all([
-          fetch('/api/status', { cache: 'no-store', signal: controller.signal }),
-          fetch('/api/documents', { cache: 'no-store', signal: controller.signal }),
-          fetch('/api/chats', { cache: 'no-store', signal: controller.signal }),
+          apiFetch('/api/status', { cache: 'no-store', signal: controller.signal }),
+          apiFetch('/api/documents', { cache: 'no-store', signal: controller.signal }),
+          apiFetch('/api/chats', { cache: 'no-store', signal: controller.signal }),
         ])
         if (statusResponse.ok) setStatus((await statusResponse.json()) as Status)
         if (docsResponse.ok) {
@@ -69,7 +71,8 @@ export default function DashboardPage() {
     <div className="flex min-h-[100dvh] flex-col">
       <header className="sticky top-0 z-30 border-b border-line bg-ink-950/85 backdrop-blur">
         <div className="mx-auto flex h-14 w-full max-w-6xl items-center gap-3 px-4 sm:px-6">
-          <Link href="/" className="flex items-baseline gap-2.5" title="Agent RAG workspace">
+          <Link href="/" className="flex items-center gap-2.5" title="Agent RAG workspace">
+            <img src="/logo.jpeg" alt="Agent RAG logo" className="h-8 w-8 rounded-lg object-cover ring-1 ring-line-soft" />
             <span className="font-serif text-[17px] tracking-tight text-mist-100">
               Agent<span className="text-brass-400">RAG</span>
             </span>
@@ -88,6 +91,16 @@ export default function DashboardPage() {
             >
               Open workspace
             </Link>
+            <span className="hidden max-w-[160px] truncate text-[10.5px] text-mist-500 md:inline" title={user?.email || ''}>
+              {user?.name || user?.email || ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="rounded-lg border border-line px-2.5 py-1 text-[10.5px] text-mist-400 transition hover:border-red-500/40 hover:text-red-300"
+            >
+              Sign out
+            </button>
           </nav>
         </div>
       </header>

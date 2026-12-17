@@ -4,6 +4,7 @@ from app.services.relevance import (
     INSUFFICIENT_EVIDENCE,
     assess_retrieval,
     create_relevance_model,
+    match_tokens,
     question_terms,
 )
 from app.services.retrieval import rank_candidates
@@ -36,6 +37,23 @@ def test_matching_passage_passes_the_gate() -> None:
     )
     assert evidence.relevant is True
     assert evidence.coverage == 1.0
+
+
+def test_multi_part_question_passes_when_terms_are_spread_across_a_passage() -> None:
+    text = (
+        "Section 2. Performance and Cooling. The ORBIT-42 engine reaches a maximum "
+        "speed of 42,000 rpm. Its cooling loop uses liquid sodium and must be "
+        "inspected every 500 hours."
+    )
+    question = (
+        "According to the PDF, what is the maximum speed of the ORBIT-42 engine, "
+        "what does its cooling loop use, and how often must that cooling loop be inspected?"
+    )
+    model = create_relevance_model(question, [text], 0.45)
+    evidence = model.assign(text, "ORBIT-42_Field_Manual.pdf")
+    assert evidence.relevant is True
+    assert evidence.score >= 0.45
+    assert "42000" in match_tokens(text)
 
 
 def test_assess_retrieval_keeps_only_relevant_candidates() -> None:

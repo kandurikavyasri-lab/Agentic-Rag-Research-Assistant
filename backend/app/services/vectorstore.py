@@ -36,8 +36,11 @@ class VectorStore:
     def collection(self):
         return self._collection
 
-    def count(self) -> int:
-        return int(self._collection.count())
+    def count(self, user_id: str | None = None) -> int:
+        if user_id is None:
+            return int(self._collection.count())
+        result = self._collection.get(where={"user_id": user_id}, include=["metadatas"])
+        return len(result.get("ids") or [])
 
     def reset(self) -> None:
         with self._lock:
@@ -64,6 +67,7 @@ class VectorStore:
                     metadatas=[
                         {
                             "doc_id": chunk.doc_id,
+                            "user_id": chunk.user_id,
                             "doc_name": chunk.doc_name,
                             "page": int(chunk.page),
                             "chunk_index": int(chunk.index),
@@ -90,10 +94,11 @@ class VectorStore:
             if remaining.get("ids"):
                 raise RuntimeError(f"Could not remove every indexed chunk for document {doc_id}.")
 
-    def all_chunks(self) -> list[StoredChunk]:
-        if self.count() == 0:
+    def all_chunks(self, user_id: str | None = None) -> list[StoredChunk]:
+        if self.count(user_id) == 0:
             return []
-        result = self._collection.get(include=["documents", "metadatas"])
+        where = {"user_id": user_id} if user_id else None
+        result = self._collection.get(where=where, include=["documents", "metadatas"])
         ids = result.get("ids") or []
         documents = result.get("documents") or []
         metadatas = result.get("metadatas") or []
@@ -109,18 +114,21 @@ class VectorStore:
                     page=int(metadata.get("page", 1)),
                     index=int(metadata.get("chunk_index", 0)),
                     text=str(text or ""),
+                    user_id=str(metadata.get("user_id") or ""),
                 )
             )
         return chunks
 
-    def dense_query(self, query: str, k: int) -> list[DenseHit]:
-        total = self.count()
+    def dense_query(self, query: str, k: int, user_id: str | None = None) -> list[DenseHit]:
+        total = self.count(user_id)
         if total == 0:
             return []
         vector = self.embeddings.embed_query(query)
+        where = {"user_id": user_id} if user_id else None
         result = self._collection.query(
             query_embeddings=[vector],
             n_results=max(1, min(k, total)),
+            where=where,
             include=["documents", "metadatas", "distances"],
         )
         ids = (result.get("ids") or [[]])[0]
@@ -141,14 +149,21 @@ class VectorStore:
                         page=int(metadata.get("page", 1)),
                         index=int(metadata.get("chunk_index", 0)),
                         text=str(text or ""),
+                        user_id=str(metadata.get("user_id") or ""),
                     ),
                     dense=dense,
                 )
             )
         return hits
 
-    def chunks_for_document(self, doc_id: str) -> list[StoredChunk]:
-        return [chunk for chunk in self.all_chunks() if chunk.doc_id == doc_id]
+    def chunks_for_document(
+        self, doc_id: str, user_id: str | None = None
+    ) -> list[StoredChunk]:
+        return [
+            chunk
+            for chunk in self.all_chunks(user_id)
+            if chunk.doc_id == doc_id
+        ]
 
 
 _STORES: dict[str, VectorStore] = {}

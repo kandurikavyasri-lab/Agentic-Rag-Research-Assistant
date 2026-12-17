@@ -2,8 +2,8 @@
 
 The legacy demo keeps originals in ``.data/files``, document metadata in
 ``.data/store.json`` and chat history in ``.data/agent-rag.db``. This script
-copies the originals and the SQLite database, then rebuilds the Chroma index
-from the PDFs with PyMuPDF while keeping the original document IDs.
+copies the originals, imports chat history into MySQL, and rebuilds the Chroma
+index from the PDFs while keeping the original document IDs.
 
 Usage (from the project root):
 
@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -32,24 +31,67 @@ from app.services.pdf import parse_upload  # noqa: E402
 from app.services.vectorstore import get_vector_store  # noqa: E402
 
 
-def copy_chat_database(source: Path, destination: Path, force: bool) -> str:
+def migrate_chat_database(source: Path, force: bool) -> str:
     if not source.exists():
         return "no legacy chat database found"
-    if destination.exists() and not force:
-        return f"{destination} already exists (use --force to replace)"
 
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_suffix(".db.tmp")
-    temporary.unlink(missing_ok=True)
-    src = sqlite3.connect(source)
-    dst = sqlite3.connect(temporary)
+    from app.services import db as sql_db
+
+    sql_db.initialize()
+    source_db = sqlite3.connect(source)
+    source_db.row_factory = sqlite3.Row
     try:
-        src.backup(dst)
+        chats = source_db.execute("SELECT id, title, created_at, updated_at FROM chats").fetchall()
+        messages = source_db.execute(
+            "SELECT id, chat_id, role, content, sources, trace, mode, error, created_at FROM messages"
+        ).fetchall()
     finally:
-        dst.close()
-        src.close()
-    temporary.replace(destination)
-    return f"copied chat history to {destination}"
+        source_db.close()
+
+    connection = sql_db.connection()
+    try:
+        cursor = connection.cursor()
+        if force:
+            cursor.execute("DELETE FROM messages")
+            cursor.execute("DELETE FROM chats")
+        inserted_chats = 0
+        inserted_messages = 0
+        for chat in chats:
+            cursor.execute(
+                """INSERT INTO chats (id, title, created_at, updated_at)
+                   VALUES (%s, %s, %s, %s)
+                   ON DUPLICATE KEY UPDATE title = VALUES(title)""",
+                (chat["id"], chat["title"], chat["created_at"], chat["updated_at"]),
+            )
+            inserted_chats += 1
+        for message in messages:
+            cursor.execute(
+                """INSERT INTO messages
+                     (id, chat_id, role, content, sources, trace, mode, error, created_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   ON DUPLICATE KEY UPDATE content = VALUES(content)""",
+                (
+                    message["id"],
+                    message["chat_id"],
+                    message["role"],
+                    message["content"],
+                    message["sources"],
+                    message["trace"],
+                    message["mode"],
+                    message["error"],
+                    message["created_at"],
+                ),
+            )
+            inserted_messages += 1
+        connection.commit()
+        cursor.close()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+    return f"imported {inserted_chats} chat(s) and {inserted_messages} message(s) into MySQL"
 
 
 def load_legacy_docs(store_path: Path) -> list[Doc]:
@@ -68,7 +110,7 @@ def main() -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Replace an existing backend chat database and re-index documents",
+        help="Replace existing MySQL chat history and re-index documents",
     )
     args = parser.parse_args()
 
@@ -122,7 +164,7 @@ def main() -> int:
         skipped = f" ({len(parsed.empty_pages)} scanned pages skipped)" if parsed.empty_pages else ""
         print(f"  + {doc.name}: {parsed.total_pages} pages, {len(chunks)} chunks{skipped}")
 
-    print(copy_chat_database(source / "agent-rag.db", data_dir / "agent-rag.db", args.force))
+    print(migrate_chat_database(source / "agent-rag.db", args.force))
     print(f"done: {migrated} document(s), {vectors.count()} chunk(s) in ChromaDB")
     return 0
 

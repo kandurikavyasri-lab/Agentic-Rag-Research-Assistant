@@ -41,6 +41,21 @@
   }
 }
 
+/* Keep the app above OS/browser chrome (e.g. Windows taskbar in kiosk/fullscreen
+   mode) and above mobile safe areas. */
+.app-shell {
+  box-sizing: border-box;
+  height: 100dvh;
+  min-height: 0;
+  padding-bottom: max(28px, env(safe-area-inset-bottom, 0px));
+  overflow: hidden;
+}
+
+.app-footer {
+  padding-top: 0.75rem;
+  padding-bottom: max(20px, env(safe-area-inset-bottom, 0px));
+}
+
 .scroll-area {
   scrollbar-width: thin;
   scrollbar-color: #262c35 transparent;

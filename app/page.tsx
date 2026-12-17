@@ -8,6 +8,7 @@ import Library from '@/components/Library'
 import Toasts, { type Toast } from '@/components/Toasts'
 import Viewer from '@/components/Viewer'
 import { parseUploadResponse, type UploadPayload } from '@/lib/upload'
+import { demoDirectReply } from '@/lib/conversational'
 import type {
   AgentEvent,
   ChatDetail,
@@ -266,9 +267,33 @@ export default function Page() {
         serverErrors.forEach((error) => notify(error, 'error'))
         warnings.forEach((warning) => notify(warning, 'info'))
 
-        const count = payload.docs?.length ?? 0
+        const uploaded = payload.docs ?? []
+        const count = uploaded.length
         if (count) {
+          // Make uploaded docs available immediately so the user can ask questions
+          // even if the background refresh fails.
+          setDocs((prev) => {
+            const ids = new Set(prev.map((d) => d.id))
+            return [...uploaded.filter((d) => !ids.has(d.id)), ...prev]
+          })
+          setChunkCount((prev) => prev + uploaded.reduce((sum, d) => sum + (d.chunks ?? 0), 0))
+
           notify(`${count} document${count === 1 ? '' : 's'} indexed and ready to search.`, 'success')
+          const lines = uploaded.map((doc) => {
+            const parts = [`**${doc.name}**`]
+            const meta = [doc.pages ? `${doc.pages} page${doc.pages === 1 ? '' : 's'}` : '', doc.chunks ? `${doc.chunks} chunks` : '']
+              .filter(Boolean)
+              .join(', ')
+            return meta ? `- ${parts[0]} (${meta})` : `- ${parts[0]}`
+          })
+          const content =
+            count === 1
+              ? `Indexed ${lines[0].replace(/^- /, '')}. You can now ask questions about it.`
+              : `Indexed ${count} documents:\n${lines.join('\n')}\n\nYou can now ask questions across them.`
+          setMessages((previous) => [
+            ...previous,
+            { id: newId(), role: 'assistant', content },
+          ])
         } else if (!serverErrors.length) {
           notify(payload.error || 'The upload failed. Check the server log for details.', 'error')
         }
@@ -389,7 +414,7 @@ export default function Page() {
       const question = raw.trim()
       if (!question || busy) return
 
-      if (!docs.length) {
+      if (!docs.length && !demoDirectReply(question)) {
         setLibraryOpen(true)
         requestAnimationFrame(() => fileInput.current?.click())
         return
@@ -557,7 +582,8 @@ export default function Page() {
             </svg>
           </button>
 
-          <Link href="/" className="flex min-w-0 items-baseline gap-2.5" title="Agent RAG workspace">
+          <Link href="/" className="flex min-w-0 items-center gap-2.5" title="Agent RAG workspace">
+            <img src="/logo.jpeg" alt="Agent RAG logo" className="h-8 w-8 rounded-lg object-cover ring-1 ring-line-soft" />
             <span className="font-serif text-[17px] tracking-tight text-mist-100">
               Agent<span className="text-brass-400">RAG</span>
             </span>

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { apiFetch } from '@/lib/auth'
 import { formatBytes, formatDate } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import type { DocumentDetail as DocumentDetailType } from '@/lib/types'
@@ -19,7 +20,7 @@ export default function DocumentDetail({ docId, onClose, onDelete }: Props) {
 
     void (async () => {
       try {
-        const response = await fetch(`/api/documents/${docId}`, {
+        const response = await apiFetch(`/api/documents/${docId}`, {
           cache: 'no-store',
           signal: controller.signal,
         })

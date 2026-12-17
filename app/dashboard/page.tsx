@@ -71,7 +71,8 @@ export default function DashboardPage() {
     <div className="flex min-h-[100dvh] flex-col">
       <header className="sticky top-0 z-30 border-b border-line bg-ink-950/85 backdrop-blur">
         <div className="mx-auto flex h-14 w-full max-w-6xl items-center gap-3 px-4 sm:px-6">
-          <Link href="/" className="flex items-baseline gap-2.5" title="Agent RAG workspace">
+          <Link href="/" className="flex items-center gap-2.5" title="Agent RAG workspace">
+            <img src="/logo.jpeg" alt="Agent RAG logo" className="h-8 w-8 rounded-lg object-cover ring-1 ring-line-soft" />
             <span className="font-serif text-[17px] tracking-tight text-mist-100">
               Agent<span className="text-brass-400">RAG</span>
             </span>

@@ -9,6 +9,7 @@ from typing import Any
 from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings, get_settings
+from . import db as sql_db
 from .documents import DocumentStore, StoredChunk
 from .language import (
     DEFAULT_LANGUAGE,
@@ -43,6 +44,16 @@ Rules:
 - Preserve technical terminology, names, code and numbers exactly as they appear in the sources.
 - When sources disagree, say so and attribute each position.
 - Prefer a direct answer first, then supporting detail. Use Markdown with short paragraphs or tight bullets."""
+
+GENERAL_SYSTEM_PROMPT = """You are Agent RAG, a helpful general research and writing assistant.
+No documents are attached to this chat, so answer from your own general knowledge.
+
+Rules:
+- Be direct, accurate, and genuinely useful. Think step by step before answering, but do not expose private reasoning.
+- Do not pretend to have read documents, and never invent citations, page numbers, quotations, or statistics.
+- If the question depends on private, current, or unverifiable information, say so plainly and explain what you would need.
+- Use Markdown with short paragraphs or tight bullets where it helps readability.
+- Keep technical terms, names, code, formulas, and numbers precise."""
 
 
 class AgentError(Exception):
@@ -86,6 +97,20 @@ def _ranked(pool: dict[str, dict[str, Any]]) -> list[Hit]:
         )
     ranked.sort(key=lambda hit: -hit.score)
     return ranked
+
+
+def _is_overview_question(query: str, terms: list[str]) -> bool:
+    q = query.lower()
+    if re.search(
+        r"\b(summar\w*|overview|high[- ]level|key points|main points|main findings|main takeaways?|key takeaways?|what(?:'s| is) (?:this|it)(?: about)?|tell me about|describe (?:this|it)|explain (?:this|it))\b",
+        q,
+    ):
+        return True
+    if not terms:
+        # Only treat empty-term prompts as overview when they are Latin-script.
+        # Non-Latin questions may yield no ASCII tokens but still be specific.
+        return bool(re.search(r"[a-z]{2,}", q))
+    return False
 
 
 def _select_sources(hits: list[Hit]) -> list[dict[str, Any]]:
@@ -192,16 +217,17 @@ def demo_direct_reply(question: str) -> str | None:
 
     if re.fullmatch(r"(hi|hello|hey|good (morning|afternoon|evening)|greetings)( there)?", flat):
         return (
-            "Hello. I am Agent RAG. Upload PDFs, TXT or Markdown files, then ask a question and I will "
-            "answer from the indexed evidence with page-level citations."
+            "Hello. I am Agent RAG. You can chat with me normally, or upload PDFs, TXT or Markdown files "
+            "for answers grounded in your documents with page-level citations."
         )
     if re.fullmatch(r"(thanks|thank you|many thanks|cheers)( so much)?", flat):
-        return "You are welcome. Ask another question whenever you want to dig further into the library."
+        return "You are welcome. Ask another question whenever you like."
     if re.fullmatch(r"(what can you do|how does this work|what is this|who are you)\??", flat):
         return (
-            "I am a multi-document research assistant. I plan a search, retrieve passages from every "
-            "indexed document, check whether the evidence is sufficient, and answer with citations that "
-            "open at the cited page. Upload documents in the library panel to begin."
+            "I am a research assistant with two modes. I can chat normally using general knowledge, or, "
+            "when you upload documents, plan a search, retrieve passages from every indexed file, and "
+            "answer with citations that open at the cited page. Upload documents in the composer when "
+            "you want grounded answers."
         )
     return None
 
@@ -296,6 +322,16 @@ async def _translate_query(question: str, language: str, llm: LLMService) -> str
     return cleaned
 
 
+def _language_rule(answer_language: str) -> str:
+    if answer_language == DEFAULT_LANGUAGE:
+        return "Write the final answer in English."
+    return (
+        f"Write the final answer in {language_name(answer_language)}. Keep technical terms, names, code, "
+        "formulas and numbers accurate. When an English term is clearer, you may keep it in parentheses. "
+        "Do not change the meaning of quoted source text."
+    )
+
+
 def _build_answer_messages(
     question: str,
     history: list[ChatMsg],
@@ -306,18 +342,22 @@ def _build_answer_messages(
         f"[{source['n']}] {source['docName']} — page {source['page']}\n{source['text'][:PROMPT_CHARS_PER_SOURCE]}"
         for source in sources
     )
-    if answer_language == DEFAULT_LANGUAGE:
-        language_rule = "Write the final answer in English."
-    else:
-        language_rule = (
-            f"Write the final answer in {language_name(answer_language)}. Keep technical terms, names, code, "
-            "formulas and numbers accurate. When an English term is clearer, you may keep it in parentheses. "
-            "Do not change the meaning of quoted source text."
-        )
     return [
-        {"role": "system", "content": f"{SYSTEM_PROMPT}\n\n{language_rule}"},
+        {"role": "system", "content": f"{SYSTEM_PROMPT}\n\n{_language_rule(answer_language)}"},
         *history[-4:],
         {"role": "user", "content": f"Sources:\n\n{context}\n\n---\n\nQuestion: {question}"},
+    ]
+
+
+def _build_general_messages(
+    question: str,
+    history: list[ChatMsg],
+    answer_language: str = DEFAULT_LANGUAGE,
+) -> list[ChatMsg]:
+    return [
+        {"role": "system", "content": f"{GENERAL_SYSTEM_PROMPT}\n\n{_language_rule(answer_language)}"},
+        *history[-6:],
+        {"role": "user", "content": question},
     ]
 
 
@@ -417,6 +457,14 @@ def demo_answer(
         key=lambda item: (-item["relevance"], -item["source"]["score"]),
     )[:5]
 
+    # If term matching found nothing, fall back to the sources the agent
+    # already selected (they passed evidence checks / overview fallback).
+    if not excerpts:
+        excerpts = sorted(
+            (item for item in scored if len(item["snippet"]) > 40),
+            key=lambda item: (-item["relevance"], -item["source"]["score"]),
+        )[:3]
+
     if not excerpts:
         return insufficient_message(answer_language), []
 
@@ -446,6 +494,37 @@ async def _stream_text(text: str) -> AsyncIterator[dict[str, Any]]:
     for start in range(0, len(text), 90):
         yield _event("token", text=text[start : start + 90])
         await asyncio.sleep(0.01)
+
+
+async def _general_reply(
+    question: str,
+    history: list[ChatMsg],
+    answer_language: str,
+    llm: LLMService,
+) -> AsyncIterator[dict[str, Any]]:
+    """Answer a normal chat question when no documents are attached."""
+    yield _event("trace", step="Mode", detail="General chat · no documents attached")
+    yield _event("status", text="Replying")
+
+    if not llm.enabled:
+        direct = demo_direct_reply(question)
+        text = direct or (
+            "I can chat normally once a free AI model is connected. Add a free Gemini key to "
+            "backend/.env for general answers, or upload a document for cited demo answers."
+        )
+        async for token in _stream_text(text):
+            yield token
+        yield _event("done", mode="demo", rounds=0, sources=[], language=answer_language)
+        return
+
+    try:
+        async for text in llm.stream_chat(_build_general_messages(question, history, answer_language)):
+            yield _event("token", text=text)
+    except Exception as exc:
+        yield _event("error", message=f"General chat failed: {exc}")
+        return
+
+    yield _event("done", mode="llm", rounds=0, sources=[], language=answer_language)
 
 
 def _audit_citations(answer: str, sources: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -479,6 +558,7 @@ async def run_agent(
     vectors: VectorStore | None = None,
     llm: LLMService | None = None,
     language: str | None = None,
+    user_id: str = sql_db.LEGACY_USER_ID,
 ) -> AsyncIterator[dict[str, Any]]:
     settings = settings or get_settings()
     vectors = vectors or get_vector_store(settings)
@@ -492,13 +572,22 @@ async def run_agent(
     answer_language = resolve_answer_language(language, query)
     retrieval_query = query
 
-    all_chunks = await run_in_threadpool(vectors.all_chunks)
-    # Never answer from vectors whose document metadata is gone (e.g. an
-    # interrupted upload or a delete that could not finish).
-    known_docs = await run_in_threadpool(lambda: {doc.id for doc in DocumentStore(settings).list()})
-    all_chunks = [chunk for chunk in all_chunks if chunk.doc_id in known_docs]
+    # Retrieval is scoped to this account: another user's vectors are never
+    # candidates, not merely hidden after ranking. If there is no usable index,
+    # fall back to a normal chat answer instead of blocking the conversation.
+    known_docs = await run_in_threadpool(
+        lambda: {doc.id for doc in DocumentStore(settings).list(user_id)}
+    )
+    all_chunks: list[StoredChunk] = []
+    if known_docs:
+        all_chunks = await run_in_threadpool(vectors.all_chunks, user_id)
+        # Never answer from vectors whose document metadata is gone (e.g. an
+        # interrupted upload or a delete that could not finish).
+        all_chunks = [chunk for chunk in all_chunks if chunk.doc_id in known_docs]
     if not all_chunks:
-        raise AgentError("No documents are indexed yet. Upload a PDF, TXT or Markdown file first.")
+        async for event in _general_reply(query, history, answer_language, llm):
+            yield event
+        return
 
     # The index was built with an English embedding model. For another
     # language, translate the query before searching so the existing index can
@@ -576,7 +665,7 @@ async def run_agent(
         before = len(pool)
         for search_query in fresh:
             dense_hits = await run_in_threadpool(
-                vectors.dense_query, search_query, candidate_count(settings)
+                vectors.dense_query, search_query, candidate_count(settings), user_id
             )
             candidate_chunks = [hit.chunk for hit in dense_hits]
             dense_scores = {hit.chunk.id: hit.dense for hit in dense_hits}
@@ -661,11 +750,87 @@ async def run_agent(
     ]
 
     sources = _select_sources(relevant_hits)
+    if not sources and ranked:
+        terms = question_terms(query)
+        if _is_overview_question(query, terms):
+            sources = _select_sources(ranked)
+            if sources:
+                yield _event(
+                    "trace",
+                    step="Evidence check",
+                    detail="Overview question - using top retrieved passages.",
+                )
+
     if not sources:
+        web_answer = None
+        if llm.enabled and llm.supports_grounding():
+            yield _event("trace", step="Web search", detail="Not found in uploaded documents — searching the web with Gemini grounding")
+            yield _event("status", text="Searching the web")
+            try:
+                web_answer = (await llm.grounded_chat_text(
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a helpful research assistant. The user asked a question that could not be answered "
+                                "from their uploaded documents. Use Google Search grounding to answer accurately. "
+                                "Be clear and factual. If comparing prices/costs, mention that prices vary by location/plan/time "
+                                "and give ranges when possible. Do not claim the information came from the uploaded documents."
+                            ),
+                        },
+                        {"role": "user", "content": question},
+                    ],
+                    temperature=0.2,
+                    max_tokens=900,
+                )).strip()
+            except Exception as exc:
+                yield _event("trace", step="Web search", detail=f"Web grounding unavailable ({exc.__class__.__name__}) — falling back to model knowledge")
+                web_answer = None
+
+        if web_answer:
+            answer = f"{web_answer}\n\n_Source: web search (Google/Gemini grounding), not from your uploaded documents._"
+            yield _event("sources", sources=[])
+            async for token in _stream_text(answer):
+                yield token
+            yield _event("done", mode="llm", rounds=rounds, sources=[], language=answer_language)
+            return
+
+        # Fallback: use normal LLM (no grounding) for a general answer when docs don't have it.
+        if llm.enabled:
+            yield _event("trace", step="Answer", detail="No relevant document evidence — answering from model knowledge")
+            yield _event("status", text="Answering from model knowledge")
+            try:
+                general = (await llm.chat_text(
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a helpful research assistant. The user's uploaded documents did not contain enough "
+                                "information to answer this question. Answer using your general knowledge. Be clear and factual. "
+                                "Start by briefly noting the answer is not from the uploaded documents. "
+                                "If the question asks for current prices/plans, give approximate ranges and say they vary by location/time and should be verified."
+                            ),
+                        },
+                        *history[-4:],
+                        {"role": "user", "content": question},
+                    ],
+                    temperature=0.3,
+                    max_tokens=900,
+                )).strip()
+                if general:
+                    answer = f"{general}\n\n_Source: model knowledge, not from your uploaded documents._"
+                    yield _event("sources", sources=[])
+                    async for token in _stream_text(answer):
+                        yield token
+                    yield _event("done", mode="llm", rounds=rounds, sources=[], language=answer_language)
+                    return
+            except Exception:
+                pass
+
         yield _event(
             "trace",
             step="Answer",
-            detail="Insufficient evidence — unrelated passages were withheld instead of being cited.",
+            detail="Insufficient evidence - unrelated passages were withheld instead of being cited.",
         )
         yield _event("sources", sources=[])
         async for token in _stream_text(insufficient_message(answer_language)):

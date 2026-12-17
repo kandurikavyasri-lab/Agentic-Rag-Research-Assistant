@@ -140,6 +140,17 @@ describe('agent (demo mode)', () => {
     expect(events.some((event) => event.type === 'trace' && event.step === 'Retrieve')).toBe(false)
   })
 
+  it('answers an overview question using retrieved passages', async () => {
+    const events = await run('summarize this document')
+    const tokens = events.filter((event) => event.type === 'token').map((event) => event.text).join('')
+    const done = events.find((event) => event.type === 'done')
+    if (!done || done.type !== 'done') throw new Error('missing done')
+
+    expect(done.sources.length).toBeGreaterThan(0)
+    expect(tokens).not.toBe('I could not find sufficient relevant information in your uploaded documents to answer this question.')
+    expect(events.some((event) => event.type === 'error')).toBe(false)
+  })
+
   it('fails clearly when the library is empty', async () => {
     await store.write((state) => {
       state.docs = []
@@ -148,5 +159,17 @@ describe('agent (demo mode)', () => {
     await expect(agent.runAgent('What is in these documents?', [], () => undefined)).rejects.toThrow(
       /No documents are indexed/,
     )
+  })
+
+  it('answers a greeting even when the library is empty', async () => {
+    const events = await run('hi')
+    const done = events.find((event) => event.type === 'done')
+    expect(done && done.type === 'done' && done.rounds).toBe(0)
+    expect(done && done.type === 'done' && done.sources).toEqual([])
+    expect(events.some((event) => event.type === 'trace' && event.step === 'Analyze')).toBe(true)
+    expect(events.some((event) => event.type === 'trace' && event.step === 'Retrieve')).toBe(false)
+    expect(events.some((event) => event.type === 'error')).toBe(false)
+    const tokens = events.filter((event) => event.type === 'token').map((event) => String(event.text)).join('')
+    expect(tokens).toContain('Hello')
   })
 })

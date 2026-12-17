@@ -13,16 +13,20 @@ INSUFFICIENT_EVIDENCE = (
 
 GENERIC_QUERY_WORDS = set(
     """document documents doc docs uploaded upload library file files paper papers article articles author authors
-    according please explain describe summarize summarise tell give show find mention mentions mentioned discuss
+    pdf according please explain describe summarize summarise tell give show find mention mentions mentioned discuss
     discusses discussed discussion information info details detail thing things something anything say says said
-    report reports reported reporting overview each""".split()
+    report reports reported reporting overview each often must briefly matter matters limit limits relevant relevance
+    based answer answers question questions about key main point points topic topics content contents inside
+    overall general generally me my our us we""".split()
 )
 
 PROXIMITY_WINDOW = 6
 
 
 def match_tokens(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9]+(?:\.[0-9]+)?", text.lower())
+    # Treat thousands separators as part of one number: "42,000" -> "42000".
+    normalised = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text.lower())
+    return re.findall(r"[a-z0-9]+(?:\.[0-9]+)?", normalised)
 
 
 def question_terms(question: str) -> list[str]:
@@ -43,7 +47,12 @@ def term_matches(query_term: str, text_term: str) -> bool:
     if re.search(r"\d", query_term) or re.search(r"\d", text_term):
         return False
     short, long = (query_term, text_term) if len(query_term) <= len(text_term) else (text_term, query_term)
-    return len(short) >= 5 and long.startswith(short) and len(long) - len(short) <= 3
+    if len(short) < 5:
+        return False
+    if long.startswith(short) and len(long) - len(short) <= 4:
+        return True
+    stem = short[:-1] if short.endswith("e") else short
+    return len(stem) >= 5 and long.startswith(stem) and len(long) - len(stem) <= 4
 
 
 def contains_term(tokens: list[str], term: str) -> bool:
@@ -136,9 +145,12 @@ def create_relevance_model(question: str, corpus: list[str], threshold: float) -
         if len(terms) == 1:
             gate = coverage >= 0.999
         elif len(terms) == 2:
-            gate = coverage >= 0.999 and (phrase or proximity >= 0.999)
+            gate = coverage >= 0.999 and (phrase or proximity >= 0.6)
         else:
-            gate = coverage >= 0.5 and proximity >= 0.5
+            # Multi-part questions spread their key terms across a passage. A
+            # six-token window is too small for those, so require broad coverage
+            # plus a meaningful local cluster (or an exact adjacent phrase).
+            gate = coverage >= 0.5 and (phrase or proximity >= 0.25)
 
         relevant = gate and score >= threshold
 
@@ -146,7 +158,7 @@ def create_relevance_model(question: str, corpus: list[str], threshold: float) -
             reason = "None of the question's key terms appear in this passage."
         elif coverage < 0.5 and len(terms) > 2:
             reason = f"Only {len(matched_terms)} of {len(terms)} key terms matched ({_percent(coverage)}% weighted)."
-        elif proximity < 0.5 and len(terms) > 2:
+        elif proximity < 0.25 and len(terms) > 2:
             reason = (
                 "Key terms appear, but not together in one part of the passage "
                 f"({_percent(proximity)}% local co-occurrence)."
@@ -190,6 +202,7 @@ class Candidate(Generic[T]):
 @dataclass
 class RetrievalAssessment(Generic[T]):
     candidates: int
+    assessed: list[Candidate[T]]
     relevant: list[Candidate[T]]
     best: Candidate[T] | None
     model: RelevanceModel
@@ -208,6 +221,7 @@ def assess_retrieval(
     best = max(assessed, key=lambda candidate: candidate.evidence.score) if assessed else None
     return RetrievalAssessment(
         candidates=len(assessed),
+        assessed=assessed,
         relevant=[candidate for candidate in assessed if candidate.evidence.relevant],
         best=best,
         model=model,

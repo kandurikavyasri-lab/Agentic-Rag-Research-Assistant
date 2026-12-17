@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..config import get_settings
 from ..models import DocumentDetail, DocumentPage
+from ..services import auth as auth_service
 from ..services.documents import DocumentStore
 from ..services.ingest import delete_document, ingest_file
 from ..services.vectorstore import get_vector_store
@@ -17,13 +18,17 @@ router = APIRouter(tags=["documents"])
 
 
 @router.get("/api/documents")
-def list_documents() -> dict:
-    return {"docs": [doc.model_dump() for doc in DocumentStore(get_settings()).list()]}
+def list_documents(request: Request) -> dict:
+    user_id = auth_service.current_user_id(request)
+    return {
+        "docs": [doc.model_dump() for doc in DocumentStore(get_settings()).list(user_id)]
+    }
 
 
 @router.post("/api/documents")
-async def upload_documents(files: list[UploadFile] | None = File(default=None)) -> JSONResponse:
+async def upload_documents(request: Request, files: list[UploadFile] | None = File(default=None)) -> JSONResponse:
     settings = get_settings()
+    user_id = auth_service.current_user_id(request)
     files = files or []
     if not files:
         return JSONResponse({"error": "No files were received."}, status_code=400)
@@ -42,7 +47,14 @@ async def upload_documents(files: list[UploadFile] | None = File(default=None)) 
         try:
             data = await upload.read()
             result = await run_in_threadpool(
-                ingest_file, name, upload.content_type or "", data, settings
+                ingest_file,
+                name,
+                upload.content_type or "",
+                data,
+                settings,
+                None,
+                None,
+                user_id,
             )
         except Exception:
             errors.append(f"{name}: indexing failed")
@@ -54,6 +66,14 @@ async def upload_documents(files: list[UploadFile] | None = File(default=None)) 
             errors.append(result.error)
         if result.warning:
             warnings.append(result.warning)
+
+    if created:
+        auth_service.audit(
+            user_id,
+            "document_upload",
+            {"count": len(created), "names": [doc["name"] for doc in created][:20]},
+            *_client_info(request),
+        )
 
     payload = {
         "docs": created,
@@ -68,14 +88,23 @@ async def upload_documents(files: list[UploadFile] | None = File(default=None)) 
     return JSONResponse(payload, status_code=201 if created else 422)
 
 
+def _client_info(request: Request) -> tuple[str, str]:
+    ip = request.client.host if request.client else ""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        ip = forwarded.split(",")[0].strip()
+    return ip[:64], request.headers.get("user-agent", "")[:512]
+
+
 @router.get("/api/documents/{doc_id}")
-def document_detail(doc_id: str) -> dict:
+def document_detail(doc_id: str, request: Request) -> dict:
     settings = get_settings()
-    doc = DocumentStore(settings).get(doc_id)
+    user_id = auth_service.current_user_id(request)
+    doc = DocumentStore(settings).get(doc_id, user_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found.")
 
-    chunks = get_vector_store(settings).chunks_for_document(doc_id)
+    chunks = get_vector_store(settings).chunks_for_document(doc_id, user_id)
     by_page: dict[int, list[str]] = {}
     for chunk in chunks:
         by_page.setdefault(chunk.page, []).append(chunk.text)
@@ -96,11 +125,18 @@ def document_detail(doc_id: str) -> dict:
 
 
 @router.delete("/api/documents/{doc_id}")
-def remove_document(doc_id: str) -> dict:
-    removed = delete_document(doc_id, get_settings())
+def remove_document(doc_id: str, request: Request) -> dict:
+    user_id = auth_service.current_user_id(request)
+    removed = delete_document(doc_id, get_settings(), user_id)
     if removed is None:
         return JSONResponse({"error": "Document not found."}, status_code=404)
     doc, chunk_count = removed
+    auth_service.audit(
+        user_id,
+        "document_delete",
+        {"id": doc_id, "name": doc.name},
+        *_client_info(request),
+    )
     return {"ok": True, "id": doc_id, "chunksRemoved": chunk_count}
 
 
@@ -115,13 +151,14 @@ def _content_type(mime: str) -> str:
 @router.get("/api/documents/{doc_id}/file")
 def document_file(doc_id: str, request: Request) -> Response:
     settings = get_settings()
+    user_id = auth_service.current_user_id(request)
     store = DocumentStore(settings)
-    doc = store.get(doc_id)
+    doc = store.get(doc_id, user_id)
     if doc is None:
         return Response("Document not found.", status_code=404)
 
     try:
-        data = store.file_path(doc.file).read_bytes()
+        data = store.file_path(doc.file, user_id).read_bytes()
     except OSError:
         return Response("Original file is no longer available.", status_code=410)
 
@@ -129,7 +166,7 @@ def document_file(doc_id: str, request: Request) -> Response:
     headers = {
         "Content-Type": _content_type(doc.mime),
         "Content-Disposition": f"inline; filename*=UTF-8''{quote(doc.name)}",
-        "Cache-Control": "private, max-age=300",
+        "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
         "Accept-Ranges": "bytes",
     }

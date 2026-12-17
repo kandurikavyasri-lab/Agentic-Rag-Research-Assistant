@@ -205,4 +205,40 @@ describe('chat API', () => {
     expect(saved?.messages).toHaveLength(2)
     expect(saved?.messages[1].error).toBe(true)
   })
+
+  it('answers a greeting without documents and saves the reply', async () => {
+    await store.write((state) => {
+      state.docs = []
+      state.chunks = []
+    })
+
+    const events = sseEvents(await (await post({ question: 'hi', history: [] })).text())
+    expect(events.some((event) => event.type === 'error')).toBe(false)
+
+    const done = events.find((event) => event.type === 'done') as {
+      type: string
+      mode: string
+      rounds: number
+      sources: unknown[]
+    }
+    expect(done.type).toBe('done')
+    expect(done.mode).toBe('demo')
+    expect(done.rounds).toBe(0)
+    expect(done.sources).toEqual([])
+
+    const tokens = events
+      .filter((event) => event.type === 'token')
+      .map((event) => String(event.text))
+      .join('')
+    expect(tokens).toContain('Hello')
+
+    const chatEvent = events.find((event) => event.type === 'chat') as { chatId: string }
+    const saved = chatStore.getChat(chatEvent.chatId)
+    expect(saved?.messages).toHaveLength(2)
+    expect(saved?.messages[0].role).toBe('user')
+    expect(saved?.messages[0].content).toBe('hi')
+    expect(saved?.messages[1].role).toBe('assistant')
+    expect(saved?.messages[1].content).toContain('Hello')
+    expect(saved?.messages[1].error).toBe(false)
+  })
 })

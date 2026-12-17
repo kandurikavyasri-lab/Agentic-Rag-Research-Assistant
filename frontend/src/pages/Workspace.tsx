@@ -5,6 +5,7 @@ import DocumentDetail from '@/components/DocumentDetail'
 import Library from '@/components/Library'
 import Toasts, { type Toast } from '@/components/Toasts'
 import Viewer from '@/components/Viewer'
+import { apiFetch, getCsrfToken, useAuth } from '@/lib/auth'
 import { parseUploadResponse, type UploadPayload } from '@/lib/upload'
 import { LANGUAGES, useI18n, type LanguageCode } from '@/lib/i18n'
 import { useSpeechRecognition } from '@/lib/useSpeechRecognition'
@@ -32,9 +33,19 @@ type Message = {
 
 type StatusPayload = {
   mode: Mode
+  provider?: string
   chatModel: string | null
+  selectedModel?: string
   chunkCount: number
   limits?: { maxFileBytes: number; maxFilesPerUpload: number }
+}
+
+type ModelOption = {
+  id: string
+  label: string
+  provider: string
+  free: boolean
+  note?: string
 }
 
 const SAMPLE_KEYS = ['sampleFindings', 'sampleMethods', 'sampleLimitations'] as const
@@ -55,11 +66,14 @@ function isSupportedName(name: string): boolean {
 
 export default function Page() {
   const { language, setLanguage, t } = useI18n()
+  const { user, signOut } = useAuth()
   const [docs, setDocs] = useState<Doc[]>([])
   const [mode, setMode] = useState<Mode>('demo')
   const [chatModel, setChatModel] = useState<string | null>(null)
   const [chunkCount, setChunkCount] = useState(0)
   const [limits, setLimits] = useState({ maxFileBytes: DEFAULT_MAX_BYTES, maxFilesPerUpload: DEFAULT_MAX_FILES })
+  const [models, setModels] = useState<ModelOption[]>([])
+  const [selectedModel, setSelectedModel] = useState<string>(() => localStorage.getItem('agent-rag-model') || '')
 
   const [chats, setChats] = useState<ChatSession[]>([])
   const [activeChatId, setActiveChatId] = useState<string | null>(null)
@@ -124,9 +138,10 @@ export default function Page() {
 
   const refreshDocs = useCallback(async () => {
     try {
-      const [docsResponse, statusResponse] = await Promise.all([
-        fetch('/api/documents', { cache: 'no-store' }),
-        fetch('/api/status', { cache: 'no-store' }),
+      const [docsResponse, statusResponse, modelsResponse] = await Promise.all([
+        apiFetch('/api/documents', { cache: 'no-store' }),
+        apiFetch('/api/status', { cache: 'no-store' }),
+        apiFetch('/api/models', { cache: 'no-store' }),
       ])
 
       if (docsResponse.ok) {
@@ -139,6 +154,23 @@ export default function Page() {
         setChatModel(data.chatModel ?? null)
         setChunkCount(data.chunkCount ?? 0)
         if (data.limits) setLimits(data.limits)
+        if (data.selectedModel && !localStorage.getItem('agent-rag-model')) {
+          setSelectedModel(data.selectedModel)
+        }
+      }
+      if (modelsResponse.ok) {
+        const data = (await modelsResponse.json()) as { models?: ModelOption[]; defaultModel?: string }
+        const list = (data.models ?? []).filter((m) => m.free)
+        const available = new Set(list.map((m) => m.id))
+        const configured = data.defaultModel && available.has(data.defaultModel) ? data.defaultModel : ''
+        setModels(list)
+        setSelectedModel((current) => {
+          // Drop stale saved models (for example a retired Gemini model name).
+          const next = current && available.has(current) ? current : configured || list[0]?.id || ''
+          if (next) localStorage.setItem('agent-rag-model', next)
+          else localStorage.removeItem('agent-rag-model')
+          return next
+        })
       }
     } catch {
       // The dev server may still be booting; the next action retries.
@@ -147,7 +179,7 @@ export default function Page() {
 
   const refreshChats = useCallback(async () => {
     try {
-      const response = await fetch('/api/chats', { cache: 'no-store' })
+      const response = await apiFetch('/api/chats', { cache: 'no-store' })
       if (!response.ok) return
       const data = (await response.json()) as { chats?: ChatSession[] }
       setChats(data.chats ?? [])
@@ -161,7 +193,7 @@ export default function Page() {
       speech.cancel()
       setChatLoading(true)
       try {
-        const response = await fetch(`/api/chats/${encodeURIComponent(id)}`, { cache: 'no-store' })
+        const response = await apiFetch(`/api/chats/${encodeURIComponent(id)}`, { cache: 'no-store' })
         const data = (await response.json().catch(() => ({}))) as { chat?: ChatDetail; error?: string }
         if (!response.ok || !data.chat) {
           throw new Error(data.error || `Could not open the conversation (${response.status}).`)
@@ -215,7 +247,6 @@ export default function Page() {
       if (chatId) await openChat(chatId)
       if (docId) setDetailId(docId)
       if (params.get('upload') === '1') {
-        setLibraryOpen(true)
         window.setTimeout(() => fileInput.current?.click(), 300)
       }
     })()
@@ -277,6 +308,8 @@ export default function Page() {
 
       const xhr = new XMLHttpRequest()
       xhr.open('POST', '/api/documents')
+      xhr.withCredentials = true
+      xhr.setRequestHeader('X-CSRF-Token', getCsrfToken())
       xhr.timeout = 10 * 60 * 1000
 
       xhr.upload.onprogress = (event) => {
@@ -291,9 +324,32 @@ export default function Page() {
         serverErrors.forEach((error) => notify(error, 'error'))
         warnings.forEach((warning) => notify(warning, 'info'))
 
-        const count = payload.docs?.length ?? 0
+        const uploaded = payload.docs ?? []
+        const count = uploaded.length
         if (count) {
+          // Make uploaded docs available immediately so the user can ask questions
+          // even if the background refresh fails.
+          setDocs((prev) => {
+            const ids = new Set(prev.map((d) => d.id))
+            return [...uploaded.filter((d) => !ids.has(d.id)), ...prev]
+          })
+          setChunkCount((prev) => prev + uploaded.reduce((sum, d) => sum + (d.chunks ?? 0), 0))
+
           notify(`${count} document${count === 1 ? '' : 's'} indexed and ready to search.`, 'success')
+          const lines = uploaded.map((doc) => {
+            const meta = [doc.pages ? `${doc.pages} page${doc.pages === 1 ? '' : 's'}` : '', doc.chunks ? `${doc.chunks} chunks` : '']
+              .filter(Boolean)
+              .join(', ')
+            return meta ? `- **${doc.name}** (${meta})` : `- **${doc.name}**`
+          })
+          const content =
+            count === 1
+              ? `Indexed ${lines[0].replace(/^- /, '')}. You can now ask questions about it.`
+              : `Indexed ${count} documents:\n${lines.join('\n')}\n\nYou can now ask questions across them.`
+          setMessages((previous) => [
+            ...previous,
+            { id: newId(), role: 'assistant', content },
+          ])
         } else if (!serverErrors.length) {
           notify(payload.error || 'The upload failed. Check the server log for details.', 'error')
         }
@@ -344,7 +400,7 @@ export default function Page() {
       if (!window.confirm(`Remove "${doc.name}" and its vector index?`)) return
 
       try {
-        const response = await fetch(`/api/documents/${id}`, { method: 'DELETE' })
+        const response = await apiFetch(`/api/documents/${id}`, { method: 'DELETE' })
         const data = (await response.json().catch(() => ({}))) as { error?: string }
         if (!response.ok) throw new Error(data.error || `Delete failed (${response.status}).`)
         setViewer((current) => (current?.docId === id ? null : current))
@@ -375,7 +431,7 @@ export default function Page() {
       if (!window.confirm(`Delete the conversation "${chat?.title ?? 'this conversation'}"?`)) return
 
       try {
-        const response = await fetch(`/api/chats/${id}`, { method: 'DELETE' })
+        const response = await apiFetch(`/api/chats/${id}`, { method: 'DELETE' })
         if (!response.ok) {
           const data = (await response.json().catch(() => ({}))) as { error?: string }
           throw new Error(data.error || `Delete failed (${response.status}).`)
@@ -401,7 +457,7 @@ export default function Page() {
       if (!title.trim() || title.trim() === current) return
 
       try {
-        const response = await fetch(`/api/chats/${id}`, {
+        const response = await apiFetch(`/api/chats/${id}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ title: title.trim() }),
@@ -420,12 +476,6 @@ export default function Page() {
     async (raw: string) => {
       const question = raw.trim()
       if (!question || busy) return
-
-      if (!docs.length) {
-        setLibraryOpen(true)
-        requestAnimationFrame(() => fileInput.current?.click())
-        return
-      }
 
       const history = messages
         .filter((message) => !message.error && message.content.trim())
@@ -508,10 +558,10 @@ export default function Page() {
       }
 
       try {
-        const response = await fetch('/api/chat', {
+        const response = await apiFetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ question, history, chatId: chatIdAtRequest, language }),
+          body: JSON.stringify({ question, history, chatId: chatIdAtRequest, language, model: selectedModel || undefined }),
         })
 
         if (!response.ok || !response.body) {
@@ -568,7 +618,7 @@ export default function Page() {
         requestAnimationFrame(() => textareaRef.current?.focus())
       }
     },
-    [activeChatId, busy, docs.length, messages, notify, refreshChats],
+    [activeChatId, busy, language, messages, notify, refreshChats, selectedModel],
   )
 
   const submitQuestion = useCallback(() => {
@@ -586,7 +636,7 @@ export default function Page() {
   const latestTitle = chats.find((chat) => chat.id === activeChatId)?.title
 
   return (
-    <div className="flex h-[100dvh] flex-col overflow-hidden">
+    <div className="app-shell flex flex-col overflow-x-hidden">
       <header className="z-30 shrink-0 border-b border-line bg-ink-950/85 backdrop-blur">
         <div className="flex h-14 w-full items-center gap-3 px-3 sm:px-5">
           <button
@@ -600,7 +650,8 @@ export default function Page() {
             </svg>
           </button>
 
-          <Link href="/" className="flex min-w-0 items-baseline gap-2.5" title="Agent RAG workspace">
+          <Link href="/" className="flex min-w-0 items-center gap-2.5" title="Agent RAG workspace">
+            <img src="/logo.jpeg" alt="Agent RAG logo" className="h-8 w-8 rounded-lg object-cover ring-1 ring-line-soft" />
             <span className="font-serif text-[17px] tracking-tight text-mist-100">
               Agent<span className="text-brass-400">RAG</span>
             </span>
@@ -616,13 +667,35 @@ export default function Page() {
             >
               {t('overview')}
             </Link>
+
+            <label className="hidden items-center gap-1.5 sm:flex" title="Select a free AI model">
+              <span className="text-[9px] font-semibold uppercase tracking-[0.12em] text-mist-500">Model</span>
+              <select
+                value={selectedModel}
+                onChange={(event) => {
+                  const value = event.target.value
+                  setSelectedModel(value)
+                  localStorage.setItem('agent-rag-model', value)
+                }}
+                className="max-w-[220px] rounded-lg border border-line bg-ink-900/70 px-2 py-1 text-[10.5px] text-mist-200 outline-none transition hover:border-brass-500/40 focus:border-brass-500/60"
+                aria-label="Select free AI model"
+              >
+                {models.length === 0 ? <option value={selectedModel || ''}>{selectedModel || 'Free models'}</option> : null}
+                {models.map((model) => (
+                  <option key={model.id} value={model.id}>
+                    {model.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-[3px] text-[9px] font-semibold uppercase tracking-[0.12em] ${
                 mode === 'llm'
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
                   : 'border-brass-500/30 bg-brass-500/10 text-brass-300'
               }`}
-              title={mode === 'llm' ? `Answers by ${chatModel}` : 'Local embeddings, extractive answers'}
+              title={mode === 'llm' ? `Answers by ${selectedModel || chatModel || 'LLM'}` : 'Local embeddings, extractive answers. Add an API key for LLM answers.'}
             >
               <span className={`h-1 w-1 rounded-full ${mode === 'llm' ? 'bg-emerald-400' : 'bg-brass-400'}`} />
               {mode === 'llm' ? t('live') : t('demo')}
@@ -643,6 +716,20 @@ export default function Page() {
                 {t('newChat')}
               </button>
             ) : null}
+
+            <span
+              className="hidden max-w-[180px] truncate text-[10.5px] text-mist-500 xl:inline"
+              title={user?.email || ''}
+            >
+              {user?.name || user?.email || ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="rounded-lg border border-line px-2.5 py-1 text-[10.5px] text-mist-400 transition hover:border-red-500/40 hover:text-red-300"
+            >
+              Sign out
+            </button>
           </div>
         </div>
       </header>
@@ -650,7 +737,9 @@ export default function Page() {
       {mode === 'demo' ? (
         <div className="shrink-0 border-b border-brass-500/15 bg-brass-500/[0.05]">
           <div className="flex w-full items-center gap-2 px-3 py-1.5 text-[10px] leading-relaxed text-brass-200/75 sm:px-5">
-            <p className="min-w-0">{t('demoBanner')}</p>
+            <p className="min-w-0">
+              {t('demoBanner')} Add your Gemini key in <code className="text-brass-200">backend/.env</code> or run Ollama locally for full AI answers.
+            </p>
           </div>
         </div>
       ) : null}
@@ -666,23 +755,13 @@ export default function Page() {
         ) : null}
 
         <Library
-          docs={docs}
-          uploading={uploading}
-          uploadProgress={uploadProgress}
-          errors={uploadErrors}
-          chunkCount={chunkCount}
           chats={chats}
           activeChatId={activeChatId}
           chatLoading={chatLoading}
-          onPick={() => fileInput.current?.click()}
-          onUpload={upload}
-          onDelete={(id) => void removeDoc(id)}
-          onOpenDoc={setDetailId}
           onSelectChat={(id) => void openChat(id)}
           onDeleteChat={(id) => void removeChat(id)}
           onRenameChat={(id, title) => void renameChat(id, title)}
           onNewChat={newChat}
-          onClearErrors={() => setUploadErrors([])}
           onClose={libraryOpen ? () => setLibraryOpen(false) : undefined}
           className={`fixed inset-y-0 left-0 z-40 w-[86%] max-w-[330px] transition-transform duration-200 md:static md:z-auto md:w-[310px] md:shrink-0 md:translate-x-0 ${
             libraryOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
@@ -768,10 +847,7 @@ export default function Page() {
                     <div className="mt-7">
                       <button
                         type="button"
-                        onClick={() => {
-                          setLibraryOpen(true)
-                          fileInput.current?.click()
-                        }}
+                        onClick={() => fileInput.current?.click()}
                         className="inline-flex items-center gap-2 rounded-xl border border-brass-500/30 bg-brass-500/10 px-3.5 py-2 text-[12px] font-medium text-brass-200 transition hover:border-brass-400/60 hover:bg-brass-500/15"
                       >
                         <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" aria-hidden>
@@ -782,6 +858,7 @@ export default function Page() {
                       <p className="mt-2 text-[10.5px] text-mist-500">
                         {t('addFirstDocumentHint')}
                       </p>
+                      <p className="mt-1 text-[10.5px] text-mist-500">{t('normalChatHint')}</p>
                     </div>
                   )}
                 </div>
@@ -789,7 +866,49 @@ export default function Page() {
             </div>
           </div>
 
-          <div className="shrink-0 border-t border-line bg-ink-950/80 px-4 py-3 sm:px-7">
+          <div className="app-footer shrink-0 border-t border-line bg-ink-950/80 px-4 sm:px-7">
+            {uploading.length > 0 ? (
+              <div className="mx-auto mb-1.5 w-full max-w-3xl rounded-lg border border-brass-500/20 bg-brass-500/[0.06] px-2.5 py-1.5">
+                <div className="flex items-center justify-between gap-2 text-[10px] text-brass-200">
+                  <span className="truncate">
+                    {uploadProgress !== null && uploadProgress < 100
+                      ? t('uploadingFiles', { count: uploading.length })
+                      : t('indexingFiles')}
+                  </span>
+                  {uploadProgress !== null ? <span className="shrink-0 tabular-nums">{uploadProgress}%</span> : null}
+                </div>
+                <div className="mt-1 h-1 overflow-hidden rounded-full bg-ink-700">
+                  <div
+                    className={`h-full rounded-full bg-brass-400 transition-[width] duration-200 ${
+                      uploadProgress === 100 ? 'animate-pulse' : ''
+                    }`}
+                    style={{ width: `${uploadProgress ?? 18}%` }}
+                  />
+                </div>
+                <p className="mt-0.5 truncate text-[9px] text-mist-500">{uploading.join(', ')}</p>
+              </div>
+            ) : null}
+
+            {uploadErrors.length > 0 ? (
+              <div className="mx-auto mb-1.5 flex w-full max-w-3xl items-start justify-between gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1.5">
+                <div className="min-w-0 space-y-0.5">
+                  {uploadErrors.map((error) => (
+                    <p key={error} className="text-[10px] leading-relaxed text-red-200">
+                      {error}
+                    </p>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setUploadErrors([])}
+                  aria-label={t('dismissUploadErrors')}
+                  className="shrink-0 text-[10px] text-red-300/70 hover:text-red-200"
+                >
+                  ×
+                </button>
+              </div>
+            ) : null}
+
             <form
               onSubmit={(event) => {
                 event.preventDefault()
@@ -797,6 +916,29 @@ export default function Page() {
               }}
               className="mx-auto flex w-full max-w-3xl items-end gap-2 rounded-2xl border border-line bg-ink-800/70 p-1.5 transition focus-within:border-brass-500/50"
             >
+              <button
+                type="button"
+                onClick={() => fileInput.current?.click()}
+                disabled={uploading.length > 0}
+                aria-label={t('browseFiles')}
+                title={t('browseFiles')}
+                className="mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-line text-mist-400 transition hover:border-brass-500/40 hover:bg-brass-500/10 hover:text-brass-300 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {uploading.length > 0 ? (
+                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-mist-500/30 border-t-mist-200" />
+                ) : (
+                  <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
+                    <path
+                      d="M14.5 6.5 8 13a3 3 0 0 1-4.2-4.2l7-7a2 2 0 0 1 2.8 2.8l-7 7a1 1 0 0 1-1.4-1.4l6.3-6.3"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                )}
+              </button>
               <textarea
                 ref={textareaRef}
                 value={input}
@@ -808,7 +950,7 @@ export default function Page() {
                   }
                 }}
                 rows={1}
-                placeholder={docs.length ? t('askPlaceholder') : t('uploadPlaceholder')}
+                placeholder={docs.length ? t('askPlaceholder') : t('askAnyPlaceholder')}
                 className="scroll-area max-h-[168px] min-h-[38px] flex-1 resize-none bg-transparent px-2.5 py-2 text-[13.5px] leading-relaxed text-mist-100 outline-none placeholder:text-mist-500"
               />
               <select

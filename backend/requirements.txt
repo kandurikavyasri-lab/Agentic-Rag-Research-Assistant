@@ -19,3 +19,11 @@ langchain-openai>=0.3
 pytest>=8.3
 pytest-asyncio>=0.25
 httpx>=0.28
+
+# MySQL database driver
+mysql-connector-python>=8.0,<9
+
+# Authentication and session security
+argon2-cffi>=23.1
+google-auth>=2.30
+requests>=2.31
