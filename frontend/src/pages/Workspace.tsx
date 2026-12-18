@@ -4,6 +4,7 @@ import ChatMessage from '@/components/ChatMessage'
 import DocumentDetail from '@/components/DocumentDetail'
 import Library from '@/components/Library'
 import Toasts, { type Toast } from '@/components/Toasts'
+import { ConfirmDialog, PromptDialog } from '@/components/AppDialog'
 import Viewer from '@/components/Viewer'
 import { apiFetch, getCsrfToken, useAuth } from '@/lib/auth'
 import { parseUploadResponse, type UploadPayload } from '@/lib/upload'
@@ -91,6 +92,8 @@ export default function Page() {
   const [viewer, setViewer] = useState<Source | null>(null)
   const [detailId, setDetailId] = useState<string | null>(null)
   const [libraryOpen, setLibraryOpen] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [profileOpen, setProfileOpen] = useState(false)
   const [toasts, setToasts] = useState<Toast[]>([])
 
   const fileInput = useRef<HTMLInputElement>(null)
@@ -134,6 +137,52 @@ export default function Page() {
 
   const dismissToast = useCallback((id: string) => {
     setToasts((previous) => previous.filter((toast) => toast.id !== id))
+  }, [])
+
+  type ConfirmState = {
+    title: string
+    message: string
+    confirmLabel?: string
+    cancelLabel?: string
+    tone?: 'default' | 'danger'
+  }
+  type PromptState = {
+    title: string
+    message: string
+    initialValue?: string
+    placeholder?: string
+    confirmLabel?: string
+    cancelLabel?: string
+  }
+  const [confirmState, setConfirmState] = useState<ConfirmState | null>(null)
+  const [promptState, setPromptState] = useState<PromptState | null>(null)
+  const confirmResolver = useRef<((value: boolean) => void) | null>(null)
+  const promptResolver = useRef<((value: string | null) => void) | null>(null)
+
+  const askConfirm = useCallback((state: ConfirmState) => {
+    return new Promise<boolean>((resolve) => {
+      confirmResolver.current = resolve
+      setConfirmState(state)
+    })
+  }, [])
+
+  const closeConfirm = useCallback((result: boolean) => {
+    confirmResolver.current?.(result)
+    confirmResolver.current = null
+    setConfirmState(null)
+  }, [])
+
+  const askPrompt = useCallback((state: PromptState) => {
+    return new Promise<string | null>((resolve) => {
+      promptResolver.current = resolve
+      setPromptState(state)
+    })
+  }, [])
+
+  const closePrompt = useCallback((result: string | null) => {
+    promptResolver.current?.(result)
+    promptResolver.current = null
+    setPromptState(null)
   }, [])
 
   const refreshDocs = useCallback(async () => {
@@ -203,6 +252,7 @@ export default function Page() {
   const openChat = useCallback(
     async (id: string) => {
       speech.cancel()
+      setLibraryOpen(false)
       setChatLoading(true)
       try {
         const response = await apiFetch(`/api/chats/${encodeURIComponent(id)}`, { cache: 'no-store' })
@@ -409,7 +459,14 @@ export default function Page() {
         notify('Wait for the current answer to finish before deleting a document.', 'info')
         return
       }
-      if (!window.confirm(`Remove "${doc.name}" and its vector index?`)) return
+      const confirmed = await askConfirm({
+        title: 'Remove document',
+        message: `Remove "${doc.name}" and its vector index? This cannot be undone.`,
+        confirmLabel: 'Remove',
+        cancelLabel: 'Cancel',
+        tone: 'danger',
+      })
+      if (!confirmed) return
 
       try {
         const response = await apiFetch(`/api/documents/${id}`, { method: 'DELETE' })
@@ -430,7 +487,7 @@ export default function Page() {
         notify(error instanceof Error ? error.message : 'The document could not be deleted.', 'error')
       }
     },
-    [busy, docs, notify, refreshDocs],
+    [askConfirm, busy, docs, notify, refreshDocs],
   )
 
   const removeChat = useCallback(
@@ -440,7 +497,14 @@ export default function Page() {
         return
       }
       const chat = chats.find((candidate) => candidate.id === id)
-      if (!window.confirm(`Delete the conversation "${chat?.title ?? 'this conversation'}"?`)) return
+      const confirmed = await askConfirm({
+        title: 'Delete conversation',
+        message: `Delete "${chat?.title ?? 'this conversation'}"? This will remove its messages from history.`,
+        confirmLabel: 'Delete',
+        cancelLabel: 'Cancel',
+        tone: 'danger',
+      })
+      if (!confirmed) return
 
       try {
         const response = await apiFetch(`/api/chats/${id}`, { method: 'DELETE' })
@@ -459,12 +523,19 @@ export default function Page() {
         notify(error instanceof Error ? error.message : 'The conversation could not be deleted.', 'error')
       }
     },
-    [activeChatId, busy, chats, notify, refreshChats],
+    [activeChatId, askConfirm, busy, chats, notify, refreshChats],
   )
 
   const renameChat = useCallback(
     async (id: string, current: string) => {
-      const title = window.prompt('Rename this conversation', current)
+      const title = await askPrompt({
+        title: 'Rename conversation',
+        message: 'Choose a new name for this conversation.',
+        initialValue: current,
+        placeholder: 'Conversation name',
+        confirmLabel: 'Save',
+        cancelLabel: 'Cancel',
+      })
       if (title === null) return
       if (!title.trim() || title.trim() === current) return
 
@@ -481,7 +552,7 @@ export default function Page() {
         notify(error instanceof Error ? error.message : 'The conversation could not be renamed.', 'error')
       }
     },
-    [notify, refreshChats],
+    [askPrompt, notify, refreshChats],
   )
 
   const ask = useCallback(
@@ -648,58 +719,67 @@ export default function Page() {
   const latestTitle = chats.find((chat) => chat.id === activeChatId)?.title
 
   return (
-    <div className="app-shell flex flex-col overflow-x-hidden">
-      <header className="z-30 shrink-0 border-b border-line bg-ink-950/85 backdrop-blur">
-        <div className="flex h-14 w-full items-center gap-3 px-3 sm:px-5">
+    <div className="app-shell flex min-h-[100dvh] overflow-x-hidden">
+      {libraryOpen ? (
+        <button
+          type="button"
+          aria-label={t('closeSidebar')}
+          onClick={() => setLibraryOpen(false)}
+          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-sm md:hidden"
+        />
+      ) : null}
+
+      <Library
+        chats={chats}
+        activeChatId={activeChatId}
+        chatLoading={chatLoading}
+        onSelectChat={(id) => void openChat(id)}
+        onDeleteChat={(id) => void removeChat(id)}
+        onRenameChat={(id, title) => void renameChat(id, title)}
+        onNewChat={newChat}
+        onClose={libraryOpen ? () => setLibraryOpen(false) : undefined}
+        onToggleSidebar={() => {
+          if (window.matchMedia('(min-width: 768px)').matches) {
+            setSidebarCollapsed((open) => !open)
+          } else {
+            setLibraryOpen((open) => !open)
+          }
+        }}
+        className={`fixed inset-y-0 left-0 z-40 w-[86%] max-w-[330px] transition-transform duration-200 md:static md:z-auto md:min-h-[100dvh] md:w-[300px] md:shrink-0 ${
+          libraryOpen ? 'translate-x-0' : '-translate-x-full'
+        } ${sidebarCollapsed ? 'md:hidden' : 'md:flex md:translate-x-0'}`}
+      />
+
+      {sidebarCollapsed ? (
+        <div className="hidden min-h-[100dvh] w-[68px] shrink-0 flex-col items-center border-r border-line-soft bg-ink-900/40 px-2 py-3 md:flex">
+          <Link href="/" title="Agent RAG workspace" className="mb-4">
+            <img src="/logo.jpeg" alt="Agent RAG logo" className="h-9 w-9 rounded-lg object-cover ring-1 ring-line-soft" />
+          </Link>
           <button
             type="button"
-            onClick={() => setLibraryOpen((open) => !open)}
+            onClick={() => setSidebarCollapsed(false)}
             aria-label={t('toggleSidebar')}
-            className="rounded-lg border border-line p-1.5 text-mist-400 md:hidden"
+            title={t('toggleSidebar')}
+            className="rounded-md border border-line p-2 text-mist-400 transition hover:border-brass-500/40 hover:text-brass-300"
           >
             <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
               <path d="M3 5h14M3 10h14M3 15h14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
           </button>
+        </div>
+      ) : null}
 
-          <Link href="/" className="flex min-w-0 items-center gap-2.5" title="Agent RAG workspace">
-            <img src="/logo.jpeg" alt="Agent RAG logo" className="h-8 w-8 rounded-lg object-cover ring-1 ring-line-soft" />
-            <span className="font-serif text-[17px] tracking-tight text-mist-100">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <header className="z-30 shrink-0 border-b border-line bg-ink-950/85 backdrop-blur">
+        <div className="flex h-14 w-full items-center gap-3 px-3 sm:px-5">
+          <div className="min-w-0 md:hidden">
+            <span className="font-serif text-[16px] tracking-tight text-mist-100">
               Agent<span className="text-brass-400">RAG</span>
             </span>
-            <span className="hidden text-[9.5px] font-medium uppercase tracking-[0.22em] text-mist-500 sm:inline">
-              {t('appTagline')}
-            </span>
-          </Link>
+          </div>
 
           <div className="ml-auto flex items-center gap-2.5">
-            <Link
-              href="/dashboard"
-              className="hidden rounded-lg border border-line px-2.5 py-1 text-[10.5px] text-mist-400 transition hover:border-brass-500/40 hover:text-brass-300 sm:inline"
-            >
-              {t('overview')}
-            </Link>
 
-            <label className="hidden items-center gap-1.5 sm:flex" title="Select a free AI model">
-              <span className="text-[9px] font-semibold uppercase tracking-[0.12em] text-mist-500">Model</span>
-              <select
-                value={selectedModel}
-                onChange={(event) => {
-                  const value = event.target.value
-                  setSelectedModel(value)
-                  localStorage.setItem('agent-rag-model', value)
-                }}
-                className="max-w-[220px] rounded-lg border border-line bg-ink-900/70 px-2 py-1 text-[10.5px] text-mist-200 outline-none transition hover:border-brass-500/40 focus:border-brass-500/60"
-                aria-label="Select free AI model"
-              >
-                {models.length === 0 ? <option value={selectedModel || ''}>{selectedModel || 'Free models'}</option> : null}
-                {models.map((model) => (
-                  <option key={model.id} value={model.id}>
-                    {model.label}
-                  </option>
-                ))}
-              </select>
-            </label>
 
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-[3px] text-[9px] font-semibold uppercase tracking-[0.12em] ${
@@ -729,19 +809,65 @@ export default function Page() {
               </button>
             ) : null}
 
-            <span
-              className="hidden max-w-[180px] truncate text-[10.5px] text-mist-500 xl:inline"
-              title={user?.email || ''}
-            >
-              {user?.name || user?.email || ''}
-            </span>
-            <button
-              type="button"
-              onClick={() => void signOut()}
-              className="rounded-lg border border-line px-2.5 py-1 text-[10.5px] text-mist-400 transition hover:border-red-500/40 hover:text-red-300"
-            >
-              Sign out
-            </button>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setProfileOpen((open) => !open)}
+                aria-label="Open profile menu"
+                aria-haspopup="menu"
+                aria-expanded={profileOpen}
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-line bg-ink-900/70 text-mist-200 transition hover:border-brass-500/40 hover:text-brass-300"
+                title={user?.name || user?.email || 'Profile'}
+              >
+                <span className="text-[11px] font-semibold uppercase">
+                  {(user?.name || user?.email || 'U').trim().charAt(0)}
+                </span>
+              </button>
+
+              {profileOpen ? (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Close profile menu"
+                    className="fixed inset-0 z-40 cursor-default"
+                    onClick={() => setProfileOpen(false)}
+                  />
+                  <div className="absolute right-0 top-full z-50 mt-2 w-64 rounded-2xl border border-line bg-ink-900/95 p-2 shadow-2xl shadow-black/40 backdrop-blur">
+                    <div className="rounded-xl border border-line/70 bg-ink-950/40 px-3 py-3">
+                      <p className="text-[9px] font-semibold uppercase tracking-[0.16em] text-mist-500">Signed in</p>
+                      <p className="mt-1 truncate text-[13px] font-medium text-mist-100">{user?.name || 'User'}</p>
+                      <p className="mt-0.5 truncate text-[11px] text-mist-400">{user?.email || 'No email available'}</p>
+                    </div>
+                    <div className="mt-2 space-y-1">
+                      <Link
+                        href="/profile"
+                        onClick={() => setProfileOpen(false)}
+                        className="flex w-full items-center rounded-lg px-3 py-2 text-[12px] text-mist-200 transition hover:bg-white/[0.04] hover:text-brass-300"
+                      >
+                        Profile
+                      </Link>
+                      <Link
+                        href="/dashboard"
+                        onClick={() => setProfileOpen(false)}
+                        className="flex w-full items-center rounded-lg px-3 py-2 text-[12px] text-mist-200 transition hover:bg-white/[0.04] hover:text-brass-300"
+                      >
+                        {t('overview')}
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProfileOpen(false)
+                          void signOut()
+                        }}
+                        className="flex w-full items-center rounded-lg px-3 py-2 text-left text-[12px] text-red-200 transition hover:bg-red-500/10"
+                      >
+                        Sign out
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : null}
+            </div>
           </div>
         </div>
       </header>
@@ -757,32 +883,22 @@ export default function Page() {
       ) : null}
 
       <div className="relative flex min-h-0 flex-1">
-        {libraryOpen ? (
-          <button
-            type="button"
-            aria-label={t('closeSidebar')}
-            onClick={() => setLibraryOpen(false)}
-            className="fixed inset-0 z-30 bg-black/60 backdrop-blur-sm md:hidden"
-          />
-        ) : null}
-
-        <Library
-          chats={chats}
-          activeChatId={activeChatId}
-          chatLoading={chatLoading}
-          onSelectChat={(id) => void openChat(id)}
-          onDeleteChat={(id) => void removeChat(id)}
-          onRenameChat={(id, title) => void renameChat(id, title)}
-          onNewChat={newChat}
-          onClose={libraryOpen ? () => setLibraryOpen(false) : undefined}
-          className={`fixed inset-y-0 left-0 z-40 w-[86%] max-w-[330px] transition-transform duration-200 md:static md:z-auto md:w-[310px] md:shrink-0 md:translate-x-0 ${
-            libraryOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
-          }`}
-        />
-
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div ref={scrollRef} className="scroll-area min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-7">
             <div className="mx-auto w-full max-w-3xl">
+              {!libraryOpen ? (
+                <button
+                  type="button"
+                  onClick={() => setLibraryOpen(true)}
+                  aria-label={t('toggleSidebar')}
+                  className="mb-4 inline-flex items-center gap-2 rounded-lg border border-line bg-ink-900/60 px-2.5 py-1.5 text-[11px] text-mist-300 transition hover:border-brass-500/40 hover:text-brass-300 md:hidden"
+                >
+                  <svg viewBox="0 0 20 20" className="h-3.5 w-3.5" aria-hidden>
+                    <path d="M3 5h14M3 10h14M3 15h14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                  </svg>
+                  <span>Menu</span>
+                </button>
+              ) : null}
               {chatLoading ? (
                 <div className="flex min-h-[50vh] items-center justify-center gap-2.5 text-[12px] text-mist-400">
                   <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-brass-500/30 border-t-brass-400" />
@@ -926,31 +1042,8 @@ export default function Page() {
                 event.preventDefault()
                 submitQuestion()
               }}
-              className="mx-auto flex w-full max-w-3xl items-end gap-2 rounded-2xl border border-line bg-ink-800/70 p-1.5 transition focus-within:border-brass-500/50"
+              className="mx-auto flex w-full max-w-3xl flex-col gap-2 rounded-2xl border border-line bg-ink-800/70 p-2 transition focus-within:border-brass-500/50"
             >
-              <button
-                type="button"
-                onClick={() => fileInput.current?.click()}
-                disabled={uploading.length > 0}
-                aria-label={t('browseFiles')}
-                title={t('browseFiles')}
-                className="mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-line text-mist-400 transition hover:border-brass-500/40 hover:bg-brass-500/10 hover:text-brass-300 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {uploading.length > 0 ? (
-                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-mist-500/30 border-t-mist-200" />
-                ) : (
-                  <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
-                    <path
-                      d="M14.5 6.5 8 13a3 3 0 0 1-4.2-4.2l7-7a2 2 0 0 1 2.8 2.8l-7 7a1 1 0 0 1-1.4-1.4l6.3-6.3"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                )}
-              </button>
               <textarea
                 ref={textareaRef}
                 value={input}
@@ -963,82 +1056,136 @@ export default function Page() {
                 }}
                 rows={1}
                 placeholder={docs.length ? t('askPlaceholder') : t('askAnyPlaceholder')}
-                className="scroll-area max-h-[168px] min-h-[38px] flex-1 resize-none bg-transparent px-2.5 py-2 text-[13.5px] leading-relaxed text-mist-100 outline-none placeholder:text-mist-500"
+                className="scroll-area max-h-[168px] min-h-[44px] w-full resize-none bg-transparent px-2 py-1.5 text-[13.5px] leading-relaxed text-mist-100 outline-none placeholder:text-mist-500"
               />
-              <select
-                value={language}
-                onChange={(event) => setLanguage(event.target.value as LanguageCode)}
-                disabled={speech.listening || speech.processing}
-                aria-label={t('languageSettings')}
-                title={t('languageSettings')}
-                className="mb-0.5 h-9 shrink-0 rounded-xl border border-line bg-ink-900/60 px-1.5 text-[11px] text-mist-300 outline-none transition hover:border-brass-500/40 focus:border-brass-500/60 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {LANGUAGES.map((entry) => (
-                  <option key={entry.code} value={entry.code}>
-                    {entry.nativeName}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={() => {
-                  if (speech.listening) speech.stop()
-                  else if (speech.processing) speech.cancel()
-                  else speech.start()
-                }}
-                aria-label={micLabel}
-                aria-pressed={speech.listening}
-                title={micLabel}
-                className={`mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition ${
-                  speech.listening
-                    ? 'border-brass-400/70 bg-brass-500/20 text-brass-300'
-                    : speech.processing
-                      ? 'border-line bg-ink-900/60 text-mist-300'
-                      : 'border-line text-mist-400 hover:border-brass-500/40 hover:bg-brass-500/10 hover:text-brass-300'
-                }`}
-              >
-                {speech.processing ? (
-                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-mist-500/30 border-t-mist-200" />
-                ) : speech.listening ? (
-                  <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
-                    <rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor" />
-                  </svg>
-                ) : (
-                  <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
-                    <rect
-                      x="7.5"
-                      y="2.5"
-                      width="5"
-                      height="9"
-                      rx="2.5"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                    />
-                    <path
-                      d="M4.5 9.5v.5a5.5 5.5 0 0 0 11 0v-.5M10 15.5V18"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                )}
-              </button>
-              <button
-                type="submit"
-                disabled={!input.trim() || busy}
-                aria-label={t('send')}
-                className="mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brass-400 text-ink-950 transition hover:bg-brass-300 disabled:cursor-not-allowed disabled:bg-ink-700 disabled:text-mist-500"
-              >
-                {busy ? (
-                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-ink-950/30 border-t-ink-950" />
-                ) : (
-                  <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
-                    <path d="M3 10 17 3l-4 14-3.2-5.2L3 10Z" fill="currentColor" />
-                  </svg>
-                )}
-              </button>
+
+              <div className="flex items-center justify-between gap-2 border-t border-line/70 pt-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => fileInput.current?.click()}
+                    disabled={uploading.length > 0}
+                    aria-label={t('browseFiles')}
+                    title={t('browseFiles')}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line text-mist-400 transition hover:border-brass-500/40 hover:bg-brass-500/10 hover:text-brass-300 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {uploading.length > 0 ? (
+                      <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-mist-500/30 border-t-mist-200" />
+                    ) : (
+                      <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
+                        <path
+                          d="M14.5 6.5 8 13a3 3 0 0 1-4.2-4.2l7-7a2 2 0 0 1 2.8 2.8l-7 7a1 1 0 0 1-1.4-1.4l6.3-6.3"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    )}
+                  </button>
+
+                  <div className="min-w-0">
+                    <label className="sr-only" htmlFor="chat-model-select">Model</label>
+                    <select
+                      id="chat-model-select"
+                      value={selectedModel}
+                      onChange={(event) => {
+                        const value = event.target.value
+                        setSelectedModel(value)
+                        localStorage.setItem('agent-rag-model', value)
+                      }}
+                      className="h-8 max-w-[220px] rounded-lg border border-line bg-ink-900/60 px-2 text-[11px] text-mist-200 outline-none transition hover:border-brass-500/40 focus:border-brass-500/60 sm:max-w-[280px]"
+                      aria-label="Select AI model"
+                      title="Select model"
+                    >
+                      {models.length === 0 ? <option value={selectedModel || ''}>{selectedModel || 'Default model'}</option> : null}
+                      {models.map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <select
+                    value={language}
+                    onChange={(event) => setLanguage(event.target.value as LanguageCode)}
+                    disabled={speech.listening || speech.processing}
+                    aria-label={t('languageSettings')}
+                    title={t('languageSettings')}
+                    className="h-8 shrink-0 rounded-lg border border-line bg-ink-900/60 px-1.5 text-[11px] text-mist-300 outline-none transition hover:border-brass-500/40 focus:border-brass-500/60 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {LANGUAGES.map((entry) => (
+                      <option key={entry.code} value={entry.code}>
+                        {entry.nativeName}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (speech.listening) speech.stop()
+                      else if (speech.processing) speech.cancel()
+                      else speech.start()
+                    }}
+                    aria-label={micLabel}
+                    aria-pressed={speech.listening}
+                    title={micLabel}
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition ${
+                      speech.listening
+                        ? 'border-brass-400/70 bg-brass-500/20 text-brass-300'
+                        : speech.processing
+                          ? 'border-line bg-ink-900/60 text-mist-300'
+                          : 'border-line text-mist-400 hover:border-brass-500/40 hover:bg-brass-500/10 hover:text-brass-300'
+                    }`}
+                  >
+                    {speech.processing ? (
+                      <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-mist-500/30 border-t-mist-200" />
+                    ) : speech.listening ? (
+                      <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
+                        <rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor" />
+                      </svg>
+                    ) : (
+                      <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
+                        <rect
+                          x="7.5"
+                          y="2.5"
+                          width="5"
+                          height="9"
+                          rx="2.5"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                        />
+                        <path
+                          d="M4.5 9.5v.5a5.5 5.5 0 0 0 11 0v-.5M10 15.5V18"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                    )}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!input.trim() || busy}
+                    aria-label={t('send')}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brass-400 text-ink-950 transition hover:bg-brass-300 disabled:cursor-not-allowed disabled:bg-ink-700 disabled:text-mist-500"
+                  >
+                    {busy ? (
+                      <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-ink-950/30 border-t-ink-950" />
+                    ) : (
+                      <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden>
+                        <path d="M3 10 17 3l-4 14-3.2-5.2L3 10Z" fill="currentColor" />
+                      </svg>
+                    )}
+                  </button>
+                </div>
+              </div>
             </form>
 
             {speech.phase !== 'idle' ? (
@@ -1125,6 +1272,7 @@ export default function Page() {
           </div>
         </main>
       </div>
+      </div>
 
       <input
         ref={fileInput}
@@ -1141,6 +1289,27 @@ export default function Page() {
 
       {detailId ? <DocumentDetail docId={detailId} onClose={() => setDetailId(null)} onDelete={(id) => void removeDoc(id)} /> : null}
       {viewer ? <Viewer source={viewer} onClose={() => setViewer(null)} /> : null}
+      <ConfirmDialog
+        open={confirmState !== null}
+        title={confirmState?.title ?? ''}
+        message={confirmState?.message ?? ''}
+        confirmLabel={confirmState?.confirmLabel}
+        cancelLabel={confirmState?.cancelLabel}
+        tone={confirmState?.tone}
+        onConfirm={() => closeConfirm(true)}
+        onCancel={() => closeConfirm(false)}
+      />
+      <PromptDialog
+        open={promptState !== null}
+        title={promptState?.title ?? ''}
+        message={promptState?.message ?? ''}
+        initialValue={promptState?.initialValue}
+        placeholder={promptState?.placeholder}
+        confirmLabel={promptState?.confirmLabel}
+        cancelLabel={promptState?.cancelLabel}
+        onConfirm={(value) => closePrompt(value)}
+        onCancel={() => closePrompt(null)}
+      />
       <Toasts toasts={toasts} onDismiss={dismissToast} />
     </div>
   )

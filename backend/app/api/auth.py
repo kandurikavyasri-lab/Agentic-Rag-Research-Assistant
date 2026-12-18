@@ -99,6 +99,63 @@ def me(request: Request) -> JSONResponse:
     return JSONResponse({"authenticated": True, "user": user})
 
 
+@router.get("/api/auth/profile")
+def profile(request: Request) -> JSONResponse:
+    user = auth_service.get_session(request.cookies.get(auth_service.SESSION_COOKIE))
+    if user is None:
+        return _error(AuthError("Not authenticated.", status_code=401))
+    return JSONResponse({"user": user})
+
+
+@router.patch("/api/auth/profile")
+async def update_profile(request: Request) -> JSONResponse:
+    user = auth_service.get_session(request.cookies.get(auth_service.SESSION_COOKIE))
+    if user is None:
+        return _error(AuthError("Not authenticated.", status_code=401))
+    payload = await _json_body(request)
+    name = str(payload.get("name") or "")
+    try:
+        updated = auth_service.update_user_name(str(user["id"]), name)
+        auth_service.audit(str(user["id"]), "profile_updated", {"name": updated.get("name")}, *_client_info(request))
+        return JSONResponse({"ok": True, "user": updated})
+    except AuthError as exc:
+        return _error(exc)
+
+
+@router.post("/api/auth/change-password")
+async def change_password(request: Request) -> JSONResponse:
+    settings = get_settings()
+    user = auth_service.get_session(request.cookies.get(auth_service.SESSION_COOKIE))
+    if user is None:
+        return _error(AuthError("Not authenticated.", status_code=401))
+
+    payload = await _json_body(request)
+    current_password = str(payload.get("currentPassword") or "")
+    new_password = str(payload.get("newPassword") or "")
+    if not current_password or not new_password:
+        return _error(AuthError("Current password and new password are required.", status_code=400))
+
+    try:
+        auth_service.memory_rate_limit(
+            f"auth:pw:{user['id']}",
+            settings.auth_rate_limit,
+            settings.auth_rate_window_seconds,
+        )
+        auth_service.change_password(str(user["id"]), current_password, new_password)
+        # Keep the current session, but revoke other sessions for safety.
+        current_token = request.cookies.get(auth_service.SESSION_COOKIE)
+        auth_service.revoke_all_sessions(str(user["id"]))
+        session_token = auth_service.create_session(str(user["id"]), *_client_info(request), settings=settings)
+        auth_service.audit(str(user["id"]), "password_changed", ip=_client_info(request)[0])
+        response = JSONResponse({"ok": True})
+        _set_session(response, session_token)
+        # Best effort: if old token hash somehow differs, it's already revoked by revoke_all_sessions.
+        _ = current_token
+        return response
+    except AuthError as exc:
+        return _error(exc)
+
+
 @router.post("/api/auth/register")
 async def register(request: Request) -> JSONResponse:
     settings = get_settings()

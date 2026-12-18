@@ -3,6 +3,7 @@ import { useEffect } from 'react'
 import AuthPage from './pages/Auth'
 import Dashboard from './pages/Dashboard'
 import Workspace from './pages/Workspace'
+import Profile from './pages/Profile'
 import { useAuth } from './lib/auth'
 
 function currentPath(): string {
@@ -31,12 +32,13 @@ export default function App() {
 
   useEffect(() => {
     const titles: Record<string, string> = {
-      '/': 'Agent RAG — AI Research Assistant',
-      '/dashboard': 'Research overview — Agent RAG',
-      '/login': 'Sign in — Agent RAG',
-      '/register': 'Create account — Agent RAG',
-      '/reset-password': 'Reset password — Agent RAG',
-      '/verify-email': 'Verify email — Agent RAG',
+      '/': 'Agent RAG - AI Research Assistant',
+      '/dashboard': 'Research overview - Agent RAG',
+      '/profile': 'Profile - Agent RAG',
+      '/login': 'Sign in - Agent RAG',
+      '/register': 'Create account - Agent RAG',
+      '/reset-password': 'Reset password - Agent RAG',
+      '/verify-email': 'Verify email - Agent RAG',
     }
     document.title = titles[path] ?? 'Agent RAG'
   }, [path])
@@ -46,10 +48,25 @@ export default function App() {
   if (path === '/reset-password') return <AuthPage mode="reset" />
   if (path === '/verify-email') return <AuthPage mode="verify" />
 
-  const dashboard = path === '/dashboard'
+  if (path === '/dashboard') {
+    return (
+      <AuthGate>
+        <Dashboard />
+      </AuthGate>
+    )
+  }
+
+  if (path === '/profile') {
+    return (
+      <AuthGate>
+        <Profile />
+      </AuthGate>
+    )
+  }
+
   return (
     <AuthGate>
-      {dashboard ? <Dashboard /> : <Workspace />}
+      <Workspace />
     </AuthGate>
   )
 }

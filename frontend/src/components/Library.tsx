@@ -1,3 +1,4 @@
+import Link from '@/components/Link'
 import { relativeTime } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import type { ChatSession } from '@/lib/types'
@@ -11,6 +12,7 @@ type Props = {
   onRenameChat: (id: string, title: string) => void
   onNewChat: () => void
   onClose?: () => void
+  onToggleSidebar?: () => void
   className?: string
 }
 
@@ -23,23 +25,53 @@ export default function Library({
   onRenameChat,
   onNewChat,
   onClose,
+  onToggleSidebar,
   className = '',
 }: Props) {
   const { t } = useI18n()
 
   return (
     <aside className={`flex min-h-0 flex-col border-r border-line-soft bg-ink-900/40 ${className}`}>
-      <div className="flex items-center justify-between px-4 pt-4">
+      <div className="flex items-center justify-between gap-2 border-b border-line-soft px-3 py-3">
+        <Link href="/" className="flex min-w-0 items-center gap-2.5" title="Agent RAG workspace">
+          <img src="/logo.jpeg" alt="Agent RAG logo" className="h-8 w-8 rounded-lg object-cover ring-1 ring-line-soft" />
+          <div className="min-w-0">
+            <span className="block font-serif text-[16px] tracking-tight text-mist-100">
+              Agent<span className="text-brass-400">RAG</span>
+            </span>
+            <span className="block text-[8.5px] font-medium uppercase tracking-[0.18em] text-mist-500">
+              {t('appTagline')}
+            </span>
+          </div>
+        </Link>
+        <div className="flex items-center gap-1.5">
+          {onClose ? (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-mist-400 md:hidden"
+            >
+              {t('close')}
+            </button>
+          ) : null}
+          {onToggleSidebar ? (
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              aria-label={t('toggleSidebar')}
+              title={t('toggleSidebar')}
+              className="rounded-md border border-line p-1.5 text-mist-400 transition hover:border-brass-500/40 hover:text-brass-300"
+            >
+              <svg viewBox="0 0 20 20" className="h-3.5 w-3.5" aria-hidden>
+                <path d="M3 5h14M3 10h14M3 15h14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="px-4 pt-4">
         <h2 className="text-[9.5px] font-semibold uppercase tracking-[0.2em] text-mist-500">{t('history')}</h2>
-        {onClose ? (
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-mist-400 md:hidden"
-          >
-            {t('close')}
-          </button>
-        ) : null}
       </div>
 
       <div className="px-3 pt-3">

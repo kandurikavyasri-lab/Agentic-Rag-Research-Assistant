@@ -6,6 +6,7 @@ import ChatMessage from '@/components/ChatMessage'
 import DocumentDetail from '@/components/DocumentDetail'
 import Library from '@/components/Library'
 import Toasts, { type Toast } from '@/components/Toasts'
+import { ConfirmDialog, PromptDialog } from '@/components/AppDialog'
 import Viewer from '@/components/Viewer'
 import { parseUploadResponse, type UploadPayload } from '@/lib/upload'
 import { demoDirectReply } from '@/lib/conversational'
@@ -98,6 +99,52 @@ export default function Page() {
 
   const dismissToast = useCallback((id: string) => {
     setToasts((previous) => previous.filter((toast) => toast.id !== id))
+  }, [])
+
+  type ConfirmState = {
+    title: string
+    message: string
+    confirmLabel?: string
+    cancelLabel?: string
+    tone?: 'default' | 'danger'
+  }
+  type PromptState = {
+    title: string
+    message: string
+    initialValue?: string
+    placeholder?: string
+    confirmLabel?: string
+    cancelLabel?: string
+  }
+  const [confirmState, setConfirmState] = useState<ConfirmState | null>(null)
+  const [promptState, setPromptState] = useState<PromptState | null>(null)
+  const confirmResolver = useRef<((value: boolean) => void) | null>(null)
+  const promptResolver = useRef<((value: string | null) => void) | null>(null)
+
+  const askConfirm = useCallback((state: ConfirmState) => {
+    return new Promise<boolean>((resolve) => {
+      confirmResolver.current = resolve
+      setConfirmState(state)
+    })
+  }, [])
+
+  const closeConfirm = useCallback((result: boolean) => {
+    confirmResolver.current?.(result)
+    confirmResolver.current = null
+    setConfirmState(null)
+  }, [])
+
+  const askPrompt = useCallback((state: PromptState) => {
+    return new Promise<string | null>((resolve) => {
+      promptResolver.current = resolve
+      setPromptState(state)
+    })
+  }, [])
+
+  const closePrompt = useCallback((result: string | null) => {
+    promptResolver.current?.(result)
+    promptResolver.current = null
+    setPromptState(null)
   }, [])
 
   const refreshDocs = useCallback(async () => {
@@ -341,7 +388,14 @@ export default function Page() {
         notify('Wait for the current answer to finish before deleting a document.', 'info')
         return
       }
-      if (!window.confirm(`Remove "${doc.name}" and its vector index?`)) return
+      const confirmed = await askConfirm({
+        title: 'Remove document',
+        message: `Remove "${doc.name}" and its vector index? This cannot be undone.`,
+        confirmLabel: 'Remove',
+        cancelLabel: 'Cancel',
+        tone: 'danger',
+      })
+      if (!confirmed) return
 
       try {
         const response = await fetch(`/api/documents/${id}`, { method: 'DELETE' })
@@ -365,7 +419,14 @@ export default function Page() {
         return
       }
       const chat = chats.find((candidate) => candidate.id === id)
-      if (!window.confirm(`Delete the conversation "${chat?.title ?? 'this conversation'}"?`)) return
+      const confirmed = await askConfirm({
+        title: 'Delete conversation',
+        message: `Delete "${chat?.title ?? 'this conversation'}"? This will remove its messages from history.`,
+        confirmLabel: 'Delete',
+        cancelLabel: 'Cancel',
+        tone: 'danger',
+      })
+      if (!confirmed) return
 
       try {
         const response = await fetch(`/api/chats/${id}`, { method: 'DELETE' })
@@ -389,7 +450,14 @@ export default function Page() {
 
   const renameChat = useCallback(
     async (id: string, current: string) => {
-      const title = window.prompt('Rename this conversation', current)
+      const title = await askPrompt({
+        title: 'Rename conversation',
+        message: 'Choose a new name for this conversation.',
+        initialValue: current,
+        placeholder: 'Conversation name',
+        confirmLabel: 'Save',
+        cancelLabel: 'Cancel',
+      })
       if (title === null) return
       if (!title.trim() || title.trim() === current) return
 
@@ -837,6 +905,27 @@ export default function Page() {
 
       {detailId ? <DocumentDetail docId={detailId} onClose={() => setDetailId(null)} onDelete={(id) => void removeDoc(id)} /> : null}
       {viewer ? <Viewer source={viewer} onClose={() => setViewer(null)} /> : null}
+      <ConfirmDialog
+        open={confirmState !== null}
+        title={confirmState?.title ?? ''}
+        message={confirmState?.message ?? ''}
+        confirmLabel={confirmState?.confirmLabel}
+        cancelLabel={confirmState?.cancelLabel}
+        tone={confirmState?.tone}
+        onConfirm={() => closeConfirm(true)}
+        onCancel={() => closeConfirm(false)}
+      />
+      <PromptDialog
+        open={promptState !== null}
+        title={promptState?.title ?? ''}
+        message={promptState?.message ?? ''}
+        initialValue={promptState?.initialValue}
+        placeholder={promptState?.placeholder}
+        confirmLabel={promptState?.confirmLabel}
+        cancelLabel={promptState?.cancelLabel}
+        onConfirm={(value) => closePrompt(value)}
+        onCancel={() => closePrompt(null)}
+      />
       <Toasts toasts={toasts} onDismiss={dismissToast} />
     </div>
   )

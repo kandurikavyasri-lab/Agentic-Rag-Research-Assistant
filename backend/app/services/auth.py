@@ -312,6 +312,46 @@ def set_password(user_id: str, password: str) -> None:
     _invalidate_user(user_id)
 
 
+def update_user_name(user_id: str, name: str) -> dict:
+    clean = str(name or "").strip()
+    if len(clean) < 2:
+        raise AuthError("Name must be at least 2 characters.", status_code=400)
+    if len(clean) > 120:
+        raise AuthError("Name is too long.", status_code=400)
+    _exec("UPDATE users SET name = %s WHERE id = %s", (clean, user_id))
+    _invalidate_user(user_id)
+    user = get_user(user_id)
+    if not user:
+        raise AuthError("Account not found.", status_code=404)
+    return user
+
+
+def change_password(user_id: str, current_password: str, new_password: str) -> None:
+    row = _one(
+        "SELECT id, password_hash, auth_provider FROM users WHERE id = %s LIMIT 1",
+        (user_id,),
+    )
+    if not row:
+        raise AuthError("Account not found.", status_code=404)
+
+    stored = row.get("password_hash")
+    provider = str(row.get("auth_provider") or "local")
+    if not stored:
+        if provider == "google":
+            raise AuthError(
+                "This account uses Google sign-in and does not have a local password yet. Use password reset to set one.",
+                status_code=400,
+            )
+        raise AuthError("Current password is incorrect.", status_code=400)
+
+    if not verify_password(str(current_password or ""), str(stored)):
+        raise AuthError("Current password is incorrect.", status_code=400)
+    if str(current_password or "") == str(new_password or ""):
+        raise AuthError("New password must be different from the current password.", status_code=400)
+
+    set_password(user_id, str(new_password or ""))
+
+
 def touch_login(user_id: str) -> None:
     _exec("UPDATE users SET last_login_at = %s WHERE id = %s", (utc_iso(), user_id))
 
